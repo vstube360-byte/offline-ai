@@ -30,6 +30,102 @@ function parseProgressPhase(text: string): 'downloading' | 'loading' | 'compilin
   return 'loading';
 }
 
+function createAbortError(): LocalAIError {
+  return new LocalAIError('ABORTED', 'Model loading cancelled.');
+}
+
+function raceWithSignalAndWorker<T>(
+  promise: Promise<T>,
+  options: {
+    signal?: AbortSignal;
+    worker?: Worker | null;
+    timeoutMs?: number;
+    timeoutMessage?: string;
+  }
+): Promise<T> {
+  const { signal, worker, timeoutMs, timeoutMessage } = options;
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: number | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      worker?.removeEventListener('error', onWorkerError);
+      worker?.removeEventListener('messageerror', onWorkerMessageError);
+    };
+
+    const finishResolve = (value: T) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => finishReject(createAbortError());
+    const onWorkerError = (evt: ErrorEvent) => {
+      finishReject(new Error(evt.message || 'WebLLM worker failed to load or crashed.'));
+    };
+    const onWorkerMessageError = () => {
+      finishReject(new Error('WebLLM worker failed to deserialize a message.'));
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    worker?.addEventListener('error', onWorkerError);
+    worker?.addEventListener('messageerror', onWorkerMessageError);
+
+    if (timeoutMs && timeoutMs > 0) {
+      timer = window.setTimeout(() => {
+        finishReject(new Error(timeoutMessage || 'WebLLM worker timed out while starting.'));
+      }, timeoutMs);
+    }
+
+    promise.then(finishResolve, finishReject);
+  });
+}
+
+async function waitForWorkerReady(worker: Worker, signal?: AbortSignal, timeoutMs = 15000): Promise<void> {
+  await raceWithSignalAndWorker(
+    new Promise<void>((resolve, reject) => {
+      const onMessage = (event: MessageEvent) => {
+        if (event.data?.kind === '__localmind_ready__') {
+          worker.removeEventListener('message', onMessage);
+          resolve();
+        }
+      };
+      const onError = (evt: ErrorEvent) => {
+        worker.removeEventListener('message', onMessage);
+        reject(new Error(evt.message || 'WebLLM worker failed to start.'));
+      };
+      worker.addEventListener('message', onMessage);
+      worker.addEventListener('error', onError, { once: true });
+      try {
+        worker.postMessage({ kind: '__localmind_ping__' });
+      } catch (err) {
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+        reject(err);
+      }
+    }),
+    {
+      signal,
+      worker,
+      timeoutMs,
+      timeoutMessage: 'WebLLM worker took too long to start.',
+    }
+  );
+}
+
 export class WebLLMAdapter implements InferenceAdapter {
   readonly runtimeId = 'webllm' as const;
   private engine: MLCEngineInterface | null = null;
@@ -116,18 +212,6 @@ export class WebLLMAdapter implements InferenceAdapter {
 
     await this.unload();
 
-    this.status = {
-      modelId: model.id,
-      runtime: 'webllm',
-      backend: 'webgpu',
-      state: 'loading',
-      progress: 0,
-      progressText: 'Initializing WebLLM engine...',
-      initTimeMs: null,
-      errorMessage: null,
-      usingWorker: false,
-    };
-
     const progressCallback = (report: InitProgressReport) => {
       if (signal?.aborted) return;
       const ratio = typeof report.progress === 'number' ? Math.max(0, Math.min(1, report.progress)) : 0;
@@ -147,41 +231,113 @@ export class WebLLMAdapter implements InferenceAdapter {
       });
     };
 
+    const emitStage = (text: string, phase: 'downloading' | 'loading' | 'compiling' = 'loading') => {
+      if (signal?.aborted) return;
+      this.status = {
+        ...this.status,
+        state: phase === 'downloading' ? 'downloading' : 'loading',
+        progress: 0,
+        progressText: text,
+      };
+      onProgress?.({
+        modelId: model.id,
+        runtime: 'webllm',
+        phase,
+        progress: 0,
+        text,
+      });
+    };
+
+    this.status = {
+      modelId: model.id,
+      runtime: 'webllm',
+      backend: 'webgpu',
+      state: 'loading',
+      progress: 0,
+      progressText: 'Loading WebLLM runtime...',
+      initTimeMs: null,
+      errorMessage: null,
+      usingWorker: false,
+    };
+    emitStage('Loading WebLLM runtime...');
+
     try {
-      const { CreateMLCEngine, CreateWebWorkerMLCEngine, prebuiltAppConfig } = await loadWebLLM();
+      const gpuApi = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+      if (gpuApi) {
+        const adapter = await raceWithSignalAndWorker(gpuApi.requestAdapter(), {
+          signal,
+          timeoutMs: 10000,
+          timeoutMessage: 'WebGPU adapter check timed out.',
+        });
+        if (!adapter) {
+          throw new LocalAIError(
+            'WEBGPU_INIT_FAILED',
+            'No compatible WebGPU adapter was found on this device. Switch to the Transformers.js (WASM) runtime for CPU fallback.'
+          );
+        }
+      }
+
+      const { CreateMLCEngine, CreateWebWorkerMLCEngine, prebuiltAppConfig } = await raceWithSignalAndWorker(
+        loadWebLLM(),
+        { signal }
+      );
+      if (signal?.aborted) throw createAbortError();
+
       let engine: MLCEngineInterface;
       let usingWorker = false;
 
       if (typeof Worker !== 'undefined') {
+        let worker: Worker | null = null;
         try {
-          const worker = new Worker(
+          emitStage('Starting WebLLM worker...');
+          worker = new Worker(
             new URL('../../../workers/webllm.worker.ts', import.meta.url),
             { type: 'module' }
           );
           this.worker = worker;
-          engine = await CreateWebWorkerMLCEngine(worker, variant.runtimeModelId, {
-            appConfig: prebuiltAppConfig,
-            initProgressCallback: progressCallback,
-          });
+
+          await waitForWorkerReady(worker, signal, 15000);
+          if (signal?.aborted) throw createAbortError();
+
+          emitStage('Downloading model config & WASM runtime...', 'downloading');
+          engine = await raceWithSignalAndWorker(
+            CreateWebWorkerMLCEngine(worker, variant.runtimeModelId, {
+              appConfig: prebuiltAppConfig,
+              initProgressCallback: progressCallback,
+            }),
+            { signal, worker }
+          );
           usingWorker = true;
         } catch (workerErr) {
-          if (this.worker) {
-            this.worker.terminate();
-            this.worker = null;
+          if (worker) {
+            worker.terminate();
+            if (this.worker === worker) {
+              this.worker = null;
+            }
           }
-          // Fall back gracefully to main-thread MLCEngine only if not aborted
-          if (signal?.aborted) throw workerErr;
-          progressCallback({ progress: 0, timeElapsed: 0, text: 'Worker unavailable — loading on main thread...' });
-          engine = await CreateMLCEngine(variant.runtimeModelId, {
-            appConfig: prebuiltAppConfig,
-            initProgressCallback: progressCallback,
-          });
+          if (signal?.aborted || (workerErr instanceof LocalAIError && workerErr.code === 'ABORTED')) {
+            throw createAbortError();
+          }
+          const reason = workerErr instanceof Error ? workerErr.message : 'Worker unavailable';
+          console.warn('[LocalMind] WebLLM worker failed, falling back to main thread:', reason);
+          emitStage(`Worker unavailable (${reason}) — loading on main thread...`, 'downloading');
+          engine = await raceWithSignalAndWorker(
+            CreateMLCEngine(variant.runtimeModelId, {
+              appConfig: prebuiltAppConfig,
+              initProgressCallback: progressCallback,
+            }),
+            { signal }
+          );
         }
       } else {
-        engine = await CreateMLCEngine(variant.runtimeModelId, {
-          appConfig: prebuiltAppConfig,
-          initProgressCallback: progressCallback,
-        });
+        emitStage('Downloading model config & WASM runtime...', 'downloading');
+        engine = await raceWithSignalAndWorker(
+          CreateMLCEngine(variant.runtimeModelId, {
+            appConfig: prebuiltAppConfig,
+            initProgressCallback: progressCallback,
+          }),
+          { signal }
+        );
       }
 
       if (signal?.aborted) {
@@ -190,7 +346,7 @@ export class WebLLMAdapter implements InferenceAdapter {
           this.worker.terminate();
           this.worker = null;
         }
-        throw new LocalAIError('ABORTED', 'Model loading cancelled.');
+        throw createAbortError();
       }
 
       this.engine = engine;

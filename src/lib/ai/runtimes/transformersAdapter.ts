@@ -152,11 +152,19 @@ export class TransformersJSAdapter implements InferenceAdapter {
       errorMessage: null,
       usingWorker: true,
     };
+    onProgress?.({
+      modelId: model.id,
+      runtime: 'transformers',
+      phase: 'loading',
+      progress: 0,
+      text: 'Starting Transformers.js worker...',
+    });
 
     return new Promise<ActiveModelStatus>((resolve, reject) => {
       const cleanup = () => {
         worker.removeEventListener('message', handleMessage);
         worker.removeEventListener('error', handleError);
+        worker.removeEventListener('messageerror', handleMessageError);
         signal?.removeEventListener('abort', handleAbort);
       };
 
@@ -171,6 +179,13 @@ export class TransformersJSAdapter implements InferenceAdapter {
       const handleError = (evt: ErrorEvent) => {
         cleanup();
         const err = normalizeAIError(evt.message || 'Transformers.js worker crashed.', 'WORKER_CRASH');
+        this.status = { ...this.status, state: 'failed', errorMessage: err.message };
+        reject(err);
+      };
+
+      const handleMessageError = () => {
+        cleanup();
+        const err = normalizeAIError('Transformers.js worker message could not be decoded.', 'WORKER_CRASH');
         this.status = { ...this.status, state: 'failed', errorMessage: err.message };
         reject(err);
       };
@@ -238,6 +253,7 @@ export class TransformersJSAdapter implements InferenceAdapter {
       signal?.addEventListener('abort', handleAbort, { once: true });
       worker.addEventListener('message', handleMessage);
       worker.addEventListener('error', handleError);
+      worker.addEventListener('messageerror', handleMessageError);
 
       worker.postMessage({
         type: 'init',

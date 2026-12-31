@@ -53,7 +53,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
           runtimeCaching: [
             {
-              urlPattern: /\.wasm(\?.*)?$/i,
+              urlPattern: ({ sameOrigin, url }) => sameOrigin && /\.wasm(\?.*)?$/i.test(url.pathname),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'localmind-wasm-runtime',

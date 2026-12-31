@@ -57,6 +57,7 @@ class ModelManager {
   private capabilities: HardwareCapabilities | null = null;
   private records = new Map<string, ModelRecord>();
   private loadAbortController: AbortController | null = null;
+  private activeLoadId = 0;
   private listeners = new Set<StateListener>();
   private initialized = false;
 
@@ -348,15 +349,17 @@ class ModelManager {
     // Ask browser for persistent storage before downloading weights (best-effort, non-blocking)
     void requestPersistentStorage();
 
-    // Cancel any prior in-flight load
+    // Cancel any prior in-flight load and enforce a single model in memory before creating a new controller
     this.cancelLoadOrDownload();
-    const controller = new AbortController();
-    this.loadAbortController = controller;
-
-    // Enforce single model in memory
+    const loadId = ++this.activeLoadId;
     if (this.activeAdapter) {
       await this.unloadActiveModel();
     }
+    if (this.activeLoadId !== loadId) {
+      throw new LocalAIError('ABORTED', 'Model loading cancelled.');
+    }
+    const controller = new AbortController();
+    this.loadAbortController = controller;
 
     const key = this.recordKey(model.id, variant.runtime);
     const totalEstBytes = variant.approxDownloadMB * 1024 * 1024;
@@ -394,6 +397,7 @@ class ModelManager {
         contextLength: Math.min(options?.contextLength ?? model.contextWindow, model.contextWindow),
         signal: controller.signal,
         onProgress: (evt) => {
+          if (this.activeLoadId !== loadId || controller.signal.aborted) return;
           const recState = evt.phase === 'downloading' ? 'downloading' : evt.phase === 'ready' ? 'loaded' : 'loading';
           this.status = {
             ...this.status,
@@ -416,6 +420,10 @@ class ModelManager {
           this.emit();
         },
       });
+
+      if (this.activeLoadId !== loadId || controller.signal.aborted) {
+        throw new LocalAIError('ABORTED', 'Model loading cancelled.');
+      }
 
       this.activeAdapter = adapter;
       this.activeVariant = variant;
@@ -440,6 +448,10 @@ class ModelManager {
       return this.getActiveStatus();
     } catch (err) {
       const normalized = normalizeAIError(err);
+      // If a newer loadModel call already superseded this one, do not clobber its status.
+      if (this.activeLoadId !== loadId) {
+        throw normalized;
+      }
       const isAborted = normalized.code === 'ABORTED';
       this.activeAdapter = null;
       this.activeVariant = null;
