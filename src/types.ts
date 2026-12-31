@@ -55,6 +55,7 @@ export interface GenerationMetrics {
   modelId?: string;
   runtime?: RuntimeId;
   backend?: BackendId;
+  finishReason?: 'stop' | 'length' | 'abort';
 }
 
 export interface ChatMessage {

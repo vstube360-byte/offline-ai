@@ -376,17 +376,21 @@ export default function App() {
       conversation,
       assistantMsg,
       historyForPrompt,
+      baseContent = '',
+      previousOutputTokens = 0,
     }: {
       conversation: Conversation;
       assistantMsg: ChatMessage;
       historyForPrompt: ChatMessage[];
+      baseContent?: string;
+      previousOutputTokens?: number;
     }) => {
       stopGeneration();
 
       if (!modelManager.isModelLoaded()) {
         const errorMsg: ChatMessage = {
           ...assistantMsg,
-          content: '',
+          content: baseContent,
           status: 'error',
           errorMessage:
             'No local AI model is loaded. Open the model selector in the header to download and load a model before generating responses.',
@@ -426,18 +430,26 @@ export default function App() {
         );
       }
 
+      // Clamp maxNewTokens to remaining context headroom to prevent silent cutoffs or overflow errors
+      const remainingForOutput = Math.max(64, contextBudget - context.estimatedInputTokens - 16);
+      const effectiveParams = {
+        ...settings.generation,
+        maxNewTokens: Math.min(settings.generation.maxNewTokens, remainingForOutput),
+      };
+
       let partialContent = '';
 
       try {
-        const result = await modelManager.generate(context.messages, settings.generation, {
+        const result = await modelManager.generate(context.messages, effectiveParams, {
           signal: controller.signal,
           onToken: (partial) => {
             partialContent = partial;
+            const merged = baseContent + partial;
             if (activeConversationIdRef.current === conversation.id) {
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantMsg.id
-                    ? { ...m, content: partial, status: 'streaming' }
+                    ? { ...m, content: merged, status: 'streaming' }
                     : m
                 )
               );
@@ -445,23 +457,37 @@ export default function App() {
           },
         });
 
+        const finalText = baseContent + result.text;
+        const turnTokens = result.metrics.outputTokens ?? 0;
+        const totalOutputTokens = previousOutputTokens + turnTokens;
+        const mergedMetrics = {
+          ...result.metrics,
+          outputTokens: totalOutputTokens > 0 ? totalOutputTokens : undefined,
+        };
+
         const finalMsg: ChatMessage = {
           ...assistantMsg,
-          content: result.text,
+          content: finalText,
           status: result.stopped ? 'stopped' : 'complete',
           modelId: statusSnap.modelId ?? undefined,
           runtime: statusSnap.runtime ?? undefined,
-          metrics: result.metrics,
-          estimatedTokens: estimateTokens(result.text),
+          metrics: mergedMetrics,
+          estimatedTokens: estimateTokens(finalText),
         };
         await saveMessage(finalMsg);
+
+        if (!result.stopped && result.metrics.finishReason === 'length') {
+          showToast(
+            `Reached max length (${effectiveParams.maxNewTokens} tok). Click Continue or raise Max new tokens in Settings.`
+          );
+        }
 
         const updatedConv: Conversation = {
           ...conversation,
           updatedAt: Date.now(),
           modelId: statusSnap.modelId,
           runtime: statusSnap.runtime,
-          preview: result.text.replace(/[#*`>_~]/g, '').replace(/\s+/g, ' ').trim().slice(0, 72),
+          preview: finalText.replace(/[#*`>_~]/g, '').replace(/\s+/g, ' ').trim().slice(0, 72),
         };
         await saveConversation(updatedConv);
         setConversations((prev) =>
@@ -477,14 +503,15 @@ export default function App() {
         }
       } catch (err) {
         const normalized = normalizeAIError(err, 'GENERATION_FAILED');
+        const mergedPartial = baseContent + partialContent;
         if (normalized.code === 'ABORTED') {
           const stoppedMsg: ChatMessage = {
             ...assistantMsg,
-            content: partialContent,
+            content: mergedPartial,
             status: 'stopped',
             modelId: statusSnap.modelId ?? undefined,
             runtime: statusSnap.runtime ?? undefined,
-            estimatedTokens: estimateTokens(partialContent),
+            estimatedTokens: estimateTokens(mergedPartial),
           };
           await saveMessage(stoppedMsg);
           if (activeConversationIdRef.current === conversation.id) {
@@ -495,7 +522,7 @@ export default function App() {
         } else {
           const errorMsg: ChatMessage = {
             ...assistantMsg,
-            content: partialContent,
+            content: mergedPartial,
             status: 'error',
             errorMessage: normalized.message,
             modelId: statusSnap.modelId ?? undefined,
@@ -683,6 +710,49 @@ export default function App() {
         conversation: targetConversation,
         assistantMsg: resetAssistantMsg,
         historyForPrompt,
+      });
+    },
+    [activeConversationId, conversations, isGenerating, messages, runInferenceStream]
+  );
+
+  const handleContinueMessage = useCallback(
+    async (assistantMessageId: string) => {
+      if (isGenerating || !activeConversationId) return;
+      const targetConversation = conversations.find((c) => c.id === activeConversationId);
+      if (!targetConversation) return;
+
+      const idx = messages.findIndex((m) => m.id === assistantMessageId);
+      if (idx === -1) return;
+
+      const existing = messages[idx];
+      if (existing.role !== 'assistant' || !existing.content.trim()) return;
+
+      const continuationPrompt: ChatMessage = {
+        id: createId('msg_cont'),
+        conversationId: activeConversationId,
+        role: 'user',
+        content:
+          'Continue seamlessly from the exact end of your previous reply. Do not repeat any text or code you already wrote.',
+        createdAt: Date.now(),
+        status: 'complete',
+      };
+
+      const streamingMsg: ChatMessage = {
+        ...existing,
+        status: 'streaming',
+        errorMessage: undefined,
+      };
+      await saveMessage(streamingMsg);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === assistantMessageId ? streamingMsg : m))
+      );
+
+      await runInferenceStream({
+        conversation: targetConversation,
+        assistantMsg: streamingMsg,
+        historyForPrompt: [...messages.slice(0, idx + 1), continuationPrompt],
+        baseContent: existing.content,
+        previousOutputTokens: existing.metrics?.outputTokens ?? 0,
       });
     },
     [activeConversationId, conversations, isGenerating, messages, runInferenceStream]
@@ -1052,6 +1122,7 @@ export default function App() {
               isGenerating={isGenerating}
               onCopyMessage={handleCopyMessage}
               onEditUserMessage={(id, text) => void handleEditUserMessage(id, text)}
+              onContinue={(id) => void handleContinueMessage(id)}
               onRegenerate={(id) => void handleRegenerateOrRetry(id)}
               onRetry={(id) => void handleRegenerateOrRetry(id)}
               onFeedback={(id, fb) => void handleFeedback(id, fb)}

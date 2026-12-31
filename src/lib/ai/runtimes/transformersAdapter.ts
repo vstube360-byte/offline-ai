@@ -29,6 +29,7 @@ interface WorkerResponse {
     totalTimeMs?: number;
     outputTokens?: number;
     tokensPerSecond?: number;
+    finishReason?: 'stop' | 'length' | 'abort';
   };
   message?: string;
 }

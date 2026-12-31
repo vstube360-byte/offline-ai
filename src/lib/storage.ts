@@ -26,7 +26,7 @@ export const DEFAULT_GENERATION_PARAMS: GenerationParams = {
   temperature: 0.7,
   topP: 0.9,
   topK: 40,
-  maxNewTokens: 512,
+  maxNewTokens: 1024,
   repetitionPenalty: 1.05,
   contextLength: 2048,
 };

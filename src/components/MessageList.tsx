@@ -18,6 +18,7 @@ interface MessageListProps {
   isGenerating: boolean;
   onCopyMessage: (content: string) => Promise<boolean>;
   onEditUserMessage: (userMessageId: string, newContent: string) => void;
+  onContinue: (assistantMessageId: string) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onRetry: (assistantMessageId: string) => void;
   onFeedback: (assistantMessageId: string, feedback: MessageFeedback) => void;
@@ -30,6 +31,7 @@ export function MessageList({
   isGenerating,
   onCopyMessage,
   onEditUserMessage,
+  onContinue,
   onRegenerate,
   onRetry,
   onFeedback,
@@ -181,9 +183,53 @@ export function MessageList({
                   syntaxHighlighting={settings.syntaxHighlighting}
                   onToast={onToast}
                 />
-                {msg.status === 'stopped' && (
-                  <div className="message-status-note">Generation stopped</div>
-                )}
+                {(() => {
+                  const outputTokens = msg.metrics?.outputTokens ?? 0;
+                  const hitLengthLimit =
+                    msg.status === 'complete' &&
+                    (msg.metrics?.finishReason === 'length' ||
+                      (!msg.metrics?.finishReason &&
+                        outputTokens > 0 &&
+                        outputTokens >= settings.generation.maxNewTokens));
+
+                  if (msg.status === 'stopped') {
+                    return (
+                      <div className="message-status-note">
+                        <span>Generation stopped</span>
+                        {msg.content.trim().length > 0 && (
+                          <button
+                            type="button"
+                            className="message-error-retry"
+                            disabled={isGenerating}
+                            onClick={() => onContinue(msg.id)}
+                          >
+                            Continue
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  if (hitLengthLimit) {
+                    return (
+                      <div className="message-status-note">
+                        <span>
+                          Reached max length{outputTokens > 0 ? ` (${outputTokens} tok)` : ''}. Raise Max new tokens in Settings or continue.
+                        </span>
+                        <button
+                          type="button"
+                          className="message-error-retry"
+                          disabled={isGenerating}
+                          onClick={() => onContinue(msg.id)}
+                        >
+                          Continue
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return null;
+                })()}
               </div>
             )}
 

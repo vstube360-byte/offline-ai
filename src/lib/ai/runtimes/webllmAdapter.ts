@@ -248,6 +248,7 @@ export class WebLLMAdapter implements InferenceAdapter {
     let firstTokenTime: number | null = null;
     let outputTokens = 0;
     let accumulated = '';
+    let rawFinishReason: string | null = null;
 
     try {
       const stream = await this.engine.chat.completions.create({
@@ -257,7 +258,7 @@ export class WebLLMAdapter implements InferenceAdapter {
         temperature: params.temperature,
         top_p: params.topP,
         max_tokens: params.maxNewTokens,
-        // Map repetitionPenalty > 1 modestly to presence_penalty when available
+        // Map repetitionPenalty > 1 modestly to frequency_penalty when available
         ...(params.repetitionPenalty > 1
           ? { frequency_penalty: Math.min(2, Number((params.repetitionPenalty - 1).toFixed(2))) }
           : {}),
@@ -269,6 +270,10 @@ export class WebLLMAdapter implements InferenceAdapter {
           break;
         }
         const delta = chunk.choices?.[0]?.delta?.content ?? '';
+        const chunkFinish = chunk.choices?.[0]?.finish_reason;
+        if (chunkFinish) {
+          rawFinishReason = chunkFinish;
+        }
         if (delta) {
           if (firstTokenTime === null) {
             firstTokenTime = performance.now();
@@ -285,6 +290,11 @@ export class WebLLMAdapter implements InferenceAdapter {
       const totalTimeMs = Math.round(performance.now() - startTime);
       const ttftMs = firstTokenTime !== null ? Math.round(firstTokenTime - startTime) : totalTimeMs;
       const decodeSeconds = Math.max(0.001, (totalTimeMs - (firstTokenTime !== null ? firstTokenTime - startTime : 0)) / 1000);
+      const finishReason: 'stop' | 'length' | 'abort' = this.stopRequested
+        ? 'abort'
+        : rawFinishReason === 'length' || outputTokens >= params.maxNewTokens
+          ? 'length'
+          : 'stop';
 
       return {
         text: accumulated,
@@ -297,6 +307,7 @@ export class WebLLMAdapter implements InferenceAdapter {
           modelId: this.status.modelId ?? undefined,
           runtime: 'webllm',
           backend: 'webgpu',
+          finishReason,
         },
       };
     } catch (err) {
@@ -310,6 +321,7 @@ export class WebLLMAdapter implements InferenceAdapter {
             modelId: this.status.modelId ?? undefined,
             runtime: 'webllm',
             backend: 'webgpu',
+            finishReason: 'abort',
           },
         };
       }

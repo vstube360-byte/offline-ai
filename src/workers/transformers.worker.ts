@@ -223,6 +223,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const ttftMs = firstTokenTime !== null ? Math.round(firstTokenTime - startTime) : totalTimeMs;
       const genSeconds = Math.max(0.001, (totalTimeMs - (firstTokenTime !== null ? firstTokenTime - startTime : 0)) / 1000);
       const wasStopped = Boolean(stoppingCriteria.interrupted);
+      const finishReason: 'stop' | 'length' | 'abort' = wasStopped
+        ? 'abort'
+        : tokenCount >= msg.params.maxNewTokens
+          ? 'length'
+          : 'stop';
 
       self.postMessage({
         type: 'done',
@@ -234,6 +239,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           totalTimeMs,
           outputTokens: tokenCount,
           tokensPerSecond: Number((tokenCount / genSeconds).toFixed(1)),
+          finishReason,
         },
       });
     } catch (err) {

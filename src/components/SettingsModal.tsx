@@ -330,10 +330,10 @@ export function SettingsModal({
 
                 <NumberSliderRow
                   label="Max new tokens"
-                  desc="Maximum tokens generated per assistant turn."
+                  desc="Maximum tokens per reply (1024+ recommended for full HTML/code answers; bounded by Context length)."
                   value={gen.maxNewTokens}
                   min={16}
-                  max={2048}
+                  max={4096}
                   step={16}
                   disabled={paramSupport ? !paramSupport.maxNewTokens : false}
                   onChange={(maxNewTokens) => onUpdateGeneration({ maxNewTokens })}
