@@ -1,4 +1,4 @@
-import * as ort from 'onnxruntime-web';
+import type { InferenceSession } from 'onnxruntime-web';
 import type {
   ActiveModelStatus,
   BackendId,
@@ -21,7 +21,7 @@ import type {
  */
 export class ONNXRuntimeAdapter implements InferenceAdapter {
   readonly runtimeId = 'onnx' as const;
-  private session: ort.InferenceSession | null = null;
+  private session: InferenceSession | null = null;
   private status: ActiveModelStatus = {
     modelId: null,
     runtime: 'onnx',
@@ -49,7 +49,7 @@ export class ONNXRuntimeAdapter implements InferenceAdapter {
     const backends = this.getAvailableBackends();
     return {
       runtime: 'onnx',
-      available: backends.length > 0 && typeof ort.InferenceSession === 'function',
+      available: backends.length > 0,
       backends,
       supportsStreaming: false,
       supportsStop: false,
@@ -100,6 +100,7 @@ export class ONNXRuntimeAdapter implements InferenceAdapter {
     };
 
     try {
+      const ort = await import('onnxruntime-web');
       const session = await ort.InferenceSession.create(entryFile, {
         executionProviders: [config.variant.backend],
       });

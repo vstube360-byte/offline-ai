@@ -1,12 +1,4 @@
-import {
-  CreateMLCEngine,
-  CreateWebWorkerMLCEngine,
-  deleteModelAllInfoInCache,
-  hasModelInCache,
-  prebuiltAppConfig,
-  type InitProgressReport,
-  type MLCEngineInterface,
-} from '@mlc-ai/web-llm';
+import type { InitProgressReport, MLCEngineInterface } from '@mlc-ai/web-llm';
 import type {
   ActiveModelStatus,
   ModelRuntimeVariant,
@@ -20,6 +12,16 @@ import type {
   InferenceAdapter,
   InitializeAdapterConfig,
 } from './types.ts';
+
+type WebLLMModule = typeof import('@mlc-ai/web-llm');
+let webllmModulePromise: Promise<WebLLMModule> | null = null;
+
+function loadWebLLM(): Promise<WebLLMModule> {
+  if (!webllmModulePromise) {
+    webllmModulePromise = import('@mlc-ai/web-llm');
+  }
+  return webllmModulePromise;
+}
 
 function parseProgressPhase(text: string): 'downloading' | 'loading' | 'compiling' {
   const lower = text.toLowerCase();
@@ -79,7 +81,13 @@ export class WebLLMAdapter implements InferenceAdapter {
   }
 
   async hasModelInCache(variant: ModelRuntimeVariant): Promise<boolean> {
+    if (typeof caches === 'undefined') return false;
     try {
+      const cacheNames = await caches.keys();
+      if (!cacheNames.includes('webllm/model')) {
+        return false;
+      }
+      const { hasModelInCache, prebuiltAppConfig } = await loadWebLLM();
       return await hasModelInCache(variant.runtimeModelId, prebuiltAppConfig);
     } catch {
       return false;
@@ -88,6 +96,7 @@ export class WebLLMAdapter implements InferenceAdapter {
 
   async deleteModelCache(variant: ModelRuntimeVariant): Promise<void> {
     try {
+      const { deleteModelAllInfoInCache, prebuiltAppConfig } = await loadWebLLM();
       await deleteModelAllInfoInCache(variant.runtimeModelId, prebuiltAppConfig);
     } catch (err) {
       throw normalizeAIError(err, 'INDEXEDDB_ERROR');
@@ -139,6 +148,7 @@ export class WebLLMAdapter implements InferenceAdapter {
     };
 
     try {
+      const { CreateMLCEngine, CreateWebWorkerMLCEngine, prebuiltAppConfig } = await loadWebLLM();
       let engine: MLCEngineInterface;
       let usingWorker = false;
 
