@@ -196,7 +196,7 @@ export interface ModelConfig {
   quantization: string;
   contextWindow: number;
   categories: ModelCategory[];
-  chatTemplate: 'chatml' | 'llama3' | 'qwen3' | 'custom';
+  chatTemplate: 'chatml' | 'llama3' | 'qwen3' | 'gemma' | 'phi3' | 'mistral' | 'custom';
   license?: string;
   tokenizerInfo: string;
   sourceUrl: string;

@@ -113,7 +113,8 @@ export function ModelLibraryModal({
       if (runtimeFilter !== 'all' && !m.variants.some((v) => v.runtime === runtimeFilter)) return false;
       if (sizeFilter === 'under-500m' && m.parametersMillions > 550) return false;
       if (sizeFilter === '500m-1.2b' && (m.parametersMillions <= 550 || m.parametersMillions > 1300)) return false;
-      if (sizeFilter === 'over-1.2b' && m.parametersMillions <= 1300) return false;
+      if (sizeFilter === '1.5b-4b' && (m.parametersMillions <= 1300 || m.parametersMillions > 4500)) return false;
+      if (sizeFilter === '7b-plus' && m.parametersMillions <= 4500) return false;
       if (categoryFilter !== 'all' && !m.categories.includes(categoryFilter as ModelCategory)) return false;
       if (downloadedOnly) {
         const rec = modelManager.getModelBestRecord(m.id);
@@ -509,7 +510,8 @@ export function ModelLibraryModal({
                     <option value="all">All sizes</option>
                     <option value="under-500m">Under 0.5B</option>
                     <option value="500m-1.2b">0.5B – 1.2B</option>
-                    <option value="over-1.2b">1.5B+</option>
+                    <option value="1.5b-4b">1.5B – 4B</option>
+                    <option value="7b-plus">7B+</option>
                   </select>
 
                   <select
