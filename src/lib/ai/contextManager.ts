@@ -1,4 +1,5 @@
-import type { ChatMessage } from '../../types.ts';
+import type { ChatAttachment, ChatMessage } from '../../types.ts';
+import { formatMessageWithAttachments } from '../fileAttachments.ts';
 
 export interface FormattedChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -23,10 +24,13 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-export function estimateConversationTokens(messages: { role: string; content: string }[]): number {
+export function estimateConversationTokens(
+  messages: { role: string; content: string; attachments?: ChatAttachment[] }[]
+): number {
   let total = 0;
   for (const m of messages) {
-    total += estimateTokens(m.content) + 4; // chat template role framing overhead
+    const combined = m.role === 'user' ? formatMessageWithAttachments(m.content, m.attachments) : m.content;
+    total += estimateTokens(combined) + 4; // chat template role framing overhead
   }
   return total + 2; // assistant reply priming overhead
 }
@@ -51,10 +55,15 @@ export function buildContextWindow({
   const maxPromptTokens = Math.max(128, safeContext - reserveForOutput);
 
   const cleanHistory = history
-    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.status !== 'error' && m.content.trim().length > 0)
+    .filter(
+      (m) =>
+        (m.role === 'user' || m.role === 'assistant') &&
+        m.status !== 'error' &&
+        (m.content.trim().length > 0 || (m.attachments && m.attachments.length > 0))
+    )
     .map((m) => ({
       role: m.role as 'user' | 'assistant',
-      content: m.content,
+      content: m.role === 'user' ? formatMessageWithAttachments(m.content, m.attachments) : m.content,
     }));
 
   const trimmedSystem = systemPrompt?.trim();

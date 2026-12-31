@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { Conversation, DropdownMenuItem } from '../types.ts';
 import { formatBytes, groupConversationsByDate } from '../lib/storage.ts';
 import {
@@ -30,7 +30,7 @@ interface SidebarProps {
   onOpenMenu: (anchor: HTMLElement, items: DropdownMenuItem[], anchorId?: string) => void;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   conversations,
   activeConversationId,
   searchQuery,
@@ -289,4 +289,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

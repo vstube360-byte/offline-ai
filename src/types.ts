@@ -58,6 +58,16 @@ export interface GenerationMetrics {
   finishReason?: 'stop' | 'length' | 'abort';
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  mimeType: string;
+  content: string;
+  estimatedTokens: number;
+  truncated?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   conversationId: string;
@@ -71,6 +81,7 @@ export interface ChatMessage {
   runtime?: RuntimeId;
   metrics?: GenerationMetrics;
   estimatedTokens?: number;
+  attachments?: ChatAttachment[];
 }
 
 export interface Conversation {

@@ -23,6 +23,12 @@ import {
   removeCustomModel,
 } from '../src/lib/ai/registry.ts';
 import {
+  MAX_ATTACHMENT_CHARS,
+  formatMessageWithAttachments,
+  isLikelyTextFile,
+  readFileAttachment,
+} from '../src/lib/fileAttachments.ts';
+import {
   DEFAULT_GENERATION_PARAMS,
   DEFAULT_SETTINGS,
   clearAllData,
@@ -428,4 +434,48 @@ test('getCodeFileMeta resolves correct extensions and safely extracts header fil
   assert.equal(getCodeFileMeta('py', '# ../../evil.py\nprint(1)').filename, 'evil.py');
   // Mismatched extension falls back to language default
   assert.equal(getCodeFileMeta('html', '<!-- notes.exe -->\n<p>hi</p>').filename, 'index.html');
+});
+
+test('file attachments validate text files, reject binaries, truncate large content, and feed contextWindow', async () => {
+  assert.equal(isLikelyTextFile({ name: 'notes.md', type: 'text/markdown' }), true);
+  assert.equal(isLikelyTextFile({ name: 'app.tsx', type: '' }), true);
+  assert.equal(isLikelyTextFile({ name: 'Dockerfile', type: '' }), true);
+  assert.equal(isLikelyTextFile({ name: 'photo.png', type: 'image/png' }), false);
+  assert.equal(isLikelyTextFile({ name: 'report.pdf', type: 'application/pdf' }), false);
+
+  const okFile = new File(['console.log("hello");\n'], 'app.js', { type: 'text/javascript' });
+  const att = await readFileAttachment(okFile);
+  assert.equal(att.name, 'app.js');
+  assert.equal(att.content, 'console.log("hello");');
+  assert.equal(att.truncated, undefined);
+
+  const formatted = formatMessageWithAttachments('Explain this file.', [att]);
+  assert.ok(formatted.includes('[Attached file: app.js'));
+  assert.ok(formatted.includes('```javascript'));
+  assert.ok(formatted.endsWith('Explain this file.'));
+
+  const ctx = buildContextWindow({
+    history: [
+      {
+        id: 'u1',
+        conversationId: 'c1',
+        role: 'user',
+        content: 'Explain this file.',
+        createdAt: 1,
+        status: 'complete',
+        attachments: [att],
+      },
+    ],
+    contextLength: 2048,
+    maxNewTokens: 512,
+  });
+  assert.ok(ctx.messages[0].content.includes('console.log("hello");'));
+
+  const binaryFile = new File([new Uint8Array([0x61, 0x00, 0x62])], 'fake.txt', { type: 'text/plain' });
+  await assert.rejects(() => readFileAttachment(binaryFile), /binary/i);
+
+  const hugeFile = new File(['a'.repeat(MAX_ATTACHMENT_CHARS + 500)], 'huge.txt', { type: 'text/plain' });
+  const hugeAtt = await readFileAttachment(hugeFile);
+  assert.equal(hugeAtt.truncated, true);
+  assert.equal(hugeAtt.content.length, MAX_ATTACHMENT_CHARS);
 });

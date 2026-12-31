@@ -556,6 +556,30 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
     if (msgIds.has(m.id)) continue;
     msgIds.add(m.id);
 
+    const attachments = Array.isArray(m.attachments)
+      ? m.attachments
+          .filter(
+            (a): a is Record<string, unknown> =>
+              isRecord(a) &&
+              typeof a.id === 'string' &&
+              typeof a.name === 'string' &&
+              typeof a.content === 'string'
+          )
+          .slice(0, 5)
+          .map((a) => ({
+            id: (a.id as string).slice(0, 128),
+            name: (a.name as string).slice(0, 160),
+            sizeBytes: typeof a.sizeBytes === 'number' && Number.isFinite(a.sizeBytes) ? Math.max(0, a.sizeBytes) : (a.content as string).length,
+            mimeType: typeof a.mimeType === 'string' ? a.mimeType.slice(0, 120) : 'text/plain',
+            content: (a.content as string).slice(0, 64000),
+            estimatedTokens:
+              typeof a.estimatedTokens === 'number' && Number.isFinite(a.estimatedTokens)
+                ? Math.max(0, Math.round(a.estimatedTokens))
+                : Math.ceil((a.content as string).length / 4),
+            ...(a.truncated === true ? { truncated: true } : {}),
+          }))
+      : undefined;
+
     validMessages.push({
       id: m.id.slice(0, 128),
       conversationId: m.conversationId.slice(0, 128),
@@ -567,6 +591,7 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
       feedback: m.feedback === 'up' || m.feedback === 'down' ? m.feedback : null,
       modelId: typeof m.modelId === 'string' ? m.modelId.slice(0, 128) : undefined,
       runtime: m.runtime === 'webllm' || m.runtime === 'transformers' || m.runtime === 'onnx' ? m.runtime : undefined,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
     });
   }
 

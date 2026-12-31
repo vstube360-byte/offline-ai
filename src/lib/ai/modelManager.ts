@@ -390,6 +390,9 @@ class ModelManager {
     this.records.set(key, loadingRecord);
     this.emit();
 
+    let lastEmitAt = 0;
+    let lastEmitPhase = '';
+
     try {
       const nextStatus = await adapter.initialize({
         model,
@@ -417,7 +420,13 @@ class ModelManager {
             });
           }
           options?.onProgress?.(evt);
-          this.emit();
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const isBoundary = evt.phase !== lastEmitPhase || evt.progress <= 0 || evt.progress >= 1;
+          if (isBoundary || now - lastEmitAt >= 80) {
+            lastEmitAt = now;
+            lastEmitPhase = evt.phase;
+            this.emit();
+          }
         },
       });
 

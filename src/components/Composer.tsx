@@ -1,10 +1,14 @@
-import { useEffect, useRef, type KeyboardEvent } from 'react';
-import type { ActiveModelStatus, DropdownMenuItem } from '../types.ts';
-import { ArrowUpIcon, PaperclipIcon, PlusIcon, StopSquareIcon } from './Icons.tsx';
+import { memo, useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import type { ActiveModelStatus, ChatAttachment, DropdownMenuItem } from '../types.ts';
+import { ATTACH_ACCEPT, formatBytesCompact } from '../lib/fileAttachments.ts';
+import { ArrowUpIcon, CloseIcon, PaperclipIcon, PlusIcon, StopSquareIcon } from './Icons.tsx';
 
 interface ComposerProps {
   value: string;
   onChange: (value: string) => void;
+  attachments: ChatAttachment[];
+  onAddFiles: (files: FileList | File[]) => void;
+  onRemoveAttachment: (id: string) => void;
   enterToSend: boolean;
   isGenerating: boolean;
   activeStatus: ActiveModelStatus;
@@ -17,13 +21,15 @@ interface ComposerProps {
   onImportConversations: () => void;
   onInsertPrompt: (text: string) => void;
   onToggleTimestamps: () => void;
-  onToast: (message: string) => void;
   onOpenMenu: (anchor: HTMLElement, items: DropdownMenuItem[], anchorId?: string) => void;
 }
 
-export function Composer({
+export const Composer = memo(function Composer({
   value,
   onChange,
+  attachments,
+  onAddFiles,
+  onRemoveAttachment,
   enterToSend,
   isGenerating,
   activeStatus,
@@ -36,10 +42,11 @@ export function Composer({
   onImportConversations,
   onInsertPrompt,
   onToggleTimestamps,
-  onToast,
   onOpenMenu,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -50,7 +57,7 @@ export function Composer({
 
   const submit = () => {
     const trimmed = value.trim();
-    if (!trimmed || isGenerating) return;
+    if ((!trimmed && attachments.length === 0) || isGenerating) return;
     onSend(trimmed);
   };
 
@@ -66,7 +73,33 @@ export function Composer({
     }
   };
 
-  const canSend = value.trim().length > 0 && !isGenerating;
+  const openFilePicker = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      if (!isDragging) setIsDragging(true);
+    }
+  };
+
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      onAddFiles(e.dataTransfer.files);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const canSend = (value.trim().length > 0 || attachments.length > 0) && !isGenerating;
   const isLoaded = activeStatus.state === 'loaded' && Boolean(activeModelName);
   const isLoading = activeStatus.state === 'loading' || activeStatus.state === 'downloading';
 
@@ -79,13 +112,63 @@ export function Composer({
   return (
     <div className="composer-wrapper">
       <div className="composer-inner">
-        <div className="composer-box">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept={ATTACH_ACCEPT}
+          hidden
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              onAddFiles(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+        <div
+          className={`composer-box${isDragging ? ' drag-active' : ''}`}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+        >
+          {attachments.length > 0 && (
+            <div className="composer-attachments" aria-label="Attached files">
+              {attachments.map((att) => (
+                <span key={att.id} className="attachment-chip" title={att.truncated ? `${att.name} (truncated to fit local memory)` : att.name}>
+                  <span className="attachment-chip-icon" aria-hidden="true">
+                    <PaperclipIcon />
+                  </span>
+                  <span className="attachment-chip-name">{att.name}</span>
+                  <span className="attachment-chip-meta">
+                    {formatBytesCompact(att.sizeBytes)}
+                    {att.truncated ? ' · truncated' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="attachment-chip-remove"
+                    aria-label={`Remove ${att.name}`}
+                    title={`Remove ${att.name}`}
+                    onClick={() => onRemoveAttachment(att.id)}
+                  >
+                    <CloseIcon size={12} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             id="composerTextarea"
             className="composer-textarea"
             rows={1}
-            placeholder="Message your AI..."
+            placeholder={
+              isDragging
+                ? 'Drop text or code files to attach...'
+                : attachments.length > 0
+                  ? 'Ask about the attached file(s)...'
+                  : 'Message your AI...'
+            }
             aria-label="Message your AI"
             value={value}
             onChange={(e) => onChange(e.target.value)}
@@ -98,9 +181,9 @@ export function Composer({
                 id="composerAttachBtn"
                 type="button"
                 className="icon-btn"
-                aria-label="Attach file"
-                title="File attachments are not supported by local text models yet"
-                onClick={() => onToast('File attachments are not supported by current text-only runtimes')}
+                aria-label="Attach text or code file"
+                title="Attach text, markdown, JSON, CSV, or code files (processed locally)"
+                onClick={openFilePicker}
               >
                 <PaperclipIcon />
               </button>
@@ -116,6 +199,11 @@ export function Composer({
                   onOpenMenu(
                     e.currentTarget,
                     [
+                      {
+                        label: 'Attach file (local)',
+                        icon: 'paperclip',
+                        onClick: openFilePicker,
+                      },
                       {
                         label: 'Open Model Library',
                         icon: 'cpu',
@@ -185,4 +273,4 @@ export function Composer({
       </div>
     </div>
   );
-}
+});

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveModelStatus,
   AppSettings,
+  ChatAttachment,
   ChatMessage,
   ConfirmDialogState,
   Conversation,
@@ -43,6 +44,10 @@ import {
 import { buildContextWindow, estimateConversationTokens, estimateTokens } from './lib/ai/contextManager.ts';
 import { formatErrorForUser, normalizeAIError } from './lib/ai/errorHandler.ts';
 import { modelManager } from './lib/ai/modelManager.ts';
+import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  readFileAttachment,
+} from './lib/fileAttachments.ts';
 import { deriveConversationTitle } from './lib/title.ts';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -86,6 +91,7 @@ export default function App() {
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [composerValue, setComposerValue] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -127,6 +133,8 @@ export default function App() {
   const importSettingsInputRef = useRef<HTMLInputElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
+  const streamRafRef = useRef<number | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   useEffect(() => {
@@ -251,14 +259,26 @@ export default function App() {
     };
   }, [refreshStats, showToast]);
 
-  // Only auto-scroll while the user hasn't scrolled away from the bottom
+  // Only auto-scroll while the user hasn't scrolled away from the bottom (batched per animation frame)
   useEffect(() => {
     if (!settings.autoScroll || !shouldAutoScrollRef.current) return;
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    container.scrollTop = container.scrollHeight;
-    lastScrollTopRef.current = container.scrollTop;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (!shouldAutoScrollRef.current) return;
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      container.scrollTop = container.scrollHeight;
+      lastScrollTopRef.current = container.scrollTop;
+    });
   }, [messages, settings.autoScroll]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
+      if (streamRafRef.current !== null) window.cancelAnimationFrame(streamRafRef.current);
+    };
+  }, []);
 
   const handleChatScroll = useCallback(() => {
     const el = scrollContainerRef.current;
@@ -409,11 +429,59 @@ export default function App() {
     [refreshStats, showToast]
   );
 
+  const handleAddFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const incoming = Array.from(fileList);
+      if (incoming.length === 0) return;
+
+      const availableSlots = Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - pendingAttachments.length);
+      if (availableSlots === 0) {
+        showToast(`Maximum ${MAX_ATTACHMENTS_PER_MESSAGE} files per message`);
+        return;
+      }
+
+      const toProcess = incoming.slice(0, availableSlots);
+      const added: ChatAttachment[] = [];
+      let truncatedCount = 0;
+
+      for (const file of toProcess) {
+        try {
+          const att = await readFileAttachment(file);
+          added.push(att);
+          if (att.truncated) truncatedCount += 1;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : `Unable to read "${file.name}"`);
+        }
+      }
+
+      if (added.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...added].slice(0, MAX_ATTACHMENTS_PER_MESSAGE));
+        if (truncatedCount > 0) {
+          showToast(
+            `Attached ${added.length} file(s); ${truncatedCount} truncated to fit local memory`
+          );
+        } else if (incoming.length > availableSlots) {
+          showToast(
+            `Attached ${added.length} file(s) (limit ${MAX_ATTACHMENTS_PER_MESSAGE} per message)`
+          );
+        } else {
+          showToast(`Attached ${added.length} file(s) locally`);
+        }
+      }
+    },
+    [pendingAttachments.length, showToast]
+  );
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
   const handleNewChat = useCallback(() => {
     stopGeneration();
     setActiveConversationId(null);
     setMessages([]);
     setComposerValue('');
+    setPendingAttachments([]);
     if (isNarrowViewport) setSidebarCollapsed(true);
   }, [isNarrowViewport, stopGeneration]);
 
@@ -499,24 +567,40 @@ export default function App() {
       };
 
       let partialContent = '';
+      let pendingFrameContent: string | null = null;
+      const cancelStreamFrame = () => {
+        if (streamRafRef.current !== null) {
+          window.cancelAnimationFrame(streamRafRef.current);
+          streamRafRef.current = null;
+        }
+        pendingFrameContent = null;
+      };
 
       try {
         const result = await modelManager.generate(context.messages, effectiveParams, {
           signal: controller.signal,
           onToken: (partial) => {
             partialContent = partial;
-            const merged = baseContent + partial;
-            if (activeConversationIdRef.current === conversation.id) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantMsg.id
-                    ? { ...m, content: merged, status: 'streaming' }
-                    : m
-                )
-              );
-            }
+            pendingFrameContent = baseContent + partial;
+            if (streamRafRef.current !== null) return;
+            streamRafRef.current = window.requestAnimationFrame(() => {
+              streamRafRef.current = null;
+              const merged = pendingFrameContent;
+              pendingFrameContent = null;
+              if (merged === null) return;
+              if (activeConversationIdRef.current === conversation.id) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === assistantMsg.id
+                      ? { ...m, content: merged, status: 'streaming' }
+                      : m
+                  )
+                );
+              }
+            });
           },
         });
+        cancelStreamFrame();
 
         const finalText = baseContent + result.text;
         const turnTokens = result.metrics.outputTokens ?? 0;
@@ -563,6 +647,7 @@ export default function App() {
           );
         }
       } catch (err) {
+        cancelStreamFrame();
         const normalized = normalizeAIError(err, 'GENERATION_FAILED');
         const mergedPartial = baseContent + partialContent;
         if (normalized.code === 'ABORTED') {
@@ -609,22 +694,33 @@ export default function App() {
   );
 
   const handleSendMessage = useCallback(
-    async (text: string) => {
+    async (text: string, overrideAttachments?: ChatAttachment[]) => {
+      const attachedFiles = overrideAttachments ?? pendingAttachments;
       const trimmed = text.trim();
-      if (!trimmed || isGenerating) return;
+      if ((!trimmed && attachedFiles.length === 0) || isGenerating) return;
+
+      const displayPrompt =
+        trimmed ||
+        `Please review the attached file${attachedFiles.length > 1 ? 's' : ''}.`;
 
       setComposerValue('');
+      if (!overrideAttachments) {
+        setPendingAttachments([]);
+      }
       const now = Date.now();
       const statusSnap = modelManager.getActiveStatus();
       let targetConversation = conversations.find((c) => c.id === activeConversationId) ?? null;
 
+      const titleSeed =
+        trimmed || (attachedFiles.length > 0 ? attachedFiles[0].name : 'New Chat');
+
       if (!targetConversation) {
         targetConversation = {
           id: createId('conv'),
-          title: deriveConversationTitle(trimmed),
+          title: deriveConversationTitle(titleSeed),
           createdAt: now,
           updatedAt: now,
-          preview: trimmed.slice(0, 72),
+          preview: displayPrompt.slice(0, 72),
           modelId: statusSnap.modelId,
           runtime: statusSnap.runtime,
         };
@@ -638,9 +734,9 @@ export default function App() {
           updatedAt: now,
           title:
             targetConversation.title === 'New Chat'
-              ? deriveConversationTitle(trimmed)
+              ? deriveConversationTitle(titleSeed)
               : targetConversation.title,
-          preview: trimmed.slice(0, 72),
+          preview: displayPrompt.slice(0, 72),
           modelId: statusSnap.modelId ?? targetConversation.modelId,
           runtime: statusSnap.runtime ?? targetConversation.runtime,
         };
@@ -657,10 +753,13 @@ export default function App() {
         id: createId('msg'),
         conversationId: targetConversation.id,
         role: 'user',
-        content: trimmed,
+        content: displayPrompt,
         createdAt: now,
         status: 'complete',
-        estimatedTokens: estimateTokens(trimmed),
+        estimatedTokens:
+          estimateTokens(displayPrompt) +
+          attachedFiles.reduce((sum, a) => sum + a.estimatedTokens, 0),
+        ...(attachedFiles.length > 0 ? { attachments: attachedFiles } : {}),
       };
 
       const assistantMsg: ChatMessage = {
@@ -689,7 +788,15 @@ export default function App() {
         historyForPrompt,
       });
     },
-    [activeConversationId, conversations, isGenerating, messages, refreshStats, runInferenceStream]
+    [
+      activeConversationId,
+      conversations,
+      isGenerating,
+      messages,
+      pendingAttachments,
+      refreshStats,
+      runInferenceStream,
+    ]
   );
 
   const handleEditUserMessage = useCallback(
@@ -932,7 +1039,11 @@ export default function App() {
           '',
           ...messages.map((m) => {
             const heading = m.role === 'user' ? '## You' : `## ${m.modelId ?? 'LocalMind'}`;
-            return `${heading}\n\n${m.content || (m.errorMessage ?? '')}\n`;
+            const attNote =
+              m.attachments && m.attachments.length > 0
+                ? `*Attached: ${m.attachments.map((a) => a.name).join(', ')}*\n\n`
+                : '';
+            return `${heading}\n\n${attNote}${m.content || (m.errorMessage ?? '')}\n`;
           }),
         ];
         downloadFile(`${slug}.md`, lines.join('\n'), 'text/markdown;charset=utf-8');
@@ -1108,7 +1219,54 @@ export default function App() {
     if (messages.length === 0) return null;
     const est = estimateConversationTokens(messages);
     return `~${est.toLocaleString()} / ${settings.generation.contextLength.toLocaleString()} ctx tok`;
-  }, [messages, settings.generation.contextLength]);
+    // Intentionally recompute only when generation finishes or message list length changes
+    // so streaming frames don't re-tokenize the entire conversation history.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages.length, isGenerating, settings.generation.contextLength]);
+
+  const handleToggleSidebar = useCallback(() => setSidebarCollapsed((prev) => !prev), []);
+  const handleCollapseSidebar = useCallback(() => setSidebarCollapsed(true), []);
+  const handleOpenSettingsAppearance = useCallback(() => {
+    setSettingsTab('appearance');
+    setSettingsOpen(true);
+    void refreshStats();
+  }, [refreshStats]);
+  const handleOpenModelLibrary = useCallback(() => {
+    void modelManager.refreshCapabilities();
+    setModelLibraryOpen(true);
+  }, []);
+  const handleOpenModelLibraryQuick = useCallback(() => {
+    setModelLibraryOpen(true);
+  }, []);
+  const handleLoadCachedModel = useCallback(
+    (modelId: string, runtime: RuntimeId) => {
+      void handleLoadModel(modelId, runtime);
+    },
+    [handleLoadModel]
+  );
+  const handleUnloadModelCb = useCallback(() => {
+    void handleUnloadModel();
+  }, [handleUnloadModel]);
+  const handleExportMarkdownCb = useCallback(() => handleExportCurrent('markdown'), [handleExportCurrent]);
+  const handleExportJsonCb = useCallback(() => handleExportCurrent('json'), [handleExportCurrent]);
+  const handleTriggerImportConvs = useCallback(() => importConvsInputRef.current?.click(), []);
+  const handleSelectPromptCb = useCallback((prompt: string) => void handleSendMessage(prompt), [handleSendMessage]);
+  const handleSendFromComposer = useCallback((text: string) => void handleSendMessage(text), [handleSendMessage]);
+  const handleEditUserMessageCb = useCallback((id: string, text: string) => void handleEditUserMessage(id, text), [handleEditUserMessage]);
+  const handleContinueCb = useCallback((id: string) => void handleContinueMessage(id), [handleContinueMessage]);
+  const handleRegenerateCb = useCallback((id: string) => void handleRegenerateOrRetry(id), [handleRegenerateOrRetry]);
+  const handleFeedbackCb = useCallback((id: string, fb: MessageFeedback) => void handleFeedback(id, fb), [handleFeedback]);
+  const handleInsertPromptCb = useCallback((text: string) => setComposerValue(text), []);
+  const handleToggleTimestampsCb = useCallback(() => {
+    handleUpdateSetting('showTimestamps', !settings.showTimestamps);
+    showToast(settings.showTimestamps ? 'Timestamps hidden' : 'Timestamps shown');
+  }, [handleUpdateSetting, settings.showTimestamps, showToast]);
+  const handleAddFilesCb = useCallback(
+    (files: FileList | File[]) => {
+      void handleAddFiles(files);
+    },
+    [handleAddFiles]
+  );
 
   const sidebarModelLabel =
     activeModelStatus.state === 'loaded' && activeModel
@@ -1163,12 +1321,8 @@ export default function App() {
         isOnline={isOnline}
         onSelectConversation={handleSelectConversation}
         onNewChat={handleNewChat}
-        onCollapse={() => setSidebarCollapsed(true)}
-        onOpenSettings={() => {
-          setSettingsTab('appearance');
-          setSettingsOpen(true);
-          void refreshStats();
-        }}
+        onCollapse={handleCollapseSidebar}
+        onOpenSettings={handleOpenSettingsAppearance}
         onRenameConversation={handleRenameConversation}
         onDeleteConversation={requestDeleteConversation}
         onOpenMenu={openMenu}
@@ -1182,18 +1336,15 @@ export default function App() {
           cachedModelName={cachedReadyEntry?.model.name ?? null}
           cachedModelId={cachedReadyEntry?.model.id ?? null}
           cachedRuntime={cachedReadyEntry?.runtime ?? null}
-          onLoadCachedModel={(modelId, runtime) => void handleLoadModel(modelId, runtime)}
-          onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+          onLoadCachedModel={handleLoadCachedModel}
+          onToggleSidebar={handleToggleSidebar}
           onNewChat={handleNewChat}
-          onOpenModelLibrary={() => {
-            void modelManager.refreshCapabilities();
-            setModelLibraryOpen(true);
-          }}
-          onUnloadModel={() => void handleUnloadModel()}
+          onOpenModelLibrary={handleOpenModelLibrary}
+          onUnloadModel={handleUnloadModelCb}
           onOpenMenu={openMenu}
-          onExportMarkdown={() => handleExportCurrent('markdown')}
-          onExportJson={() => handleExportCurrent('json')}
-          onImportConversations={() => importConvsInputRef.current?.click()}
+          onExportMarkdown={handleExportMarkdownCb}
+          onExportJson={handleExportJsonCb}
+          onImportConversations={handleTriggerImportConvs}
           onShowDetails={handleShowDetails}
           onClearConversation={handleClearCurrentConversation}
         />
@@ -1205,18 +1356,21 @@ export default function App() {
           onScroll={handleChatScroll}
         >
           {messages.length === 0 ? (
-            <EmptyState onSelectPrompt={(prompt) => void handleSendMessage(prompt)} />
+            <EmptyState onSelectPrompt={handleSelectPromptCb} />
           ) : (
             <MessageList
               messages={messages}
-              settings={settings}
+              showTimestamps={settings.showTimestamps}
+              markdownRendering={settings.markdownRendering}
+              syntaxHighlighting={settings.syntaxHighlighting}
+              maxNewTokens={settings.generation.maxNewTokens}
               isGenerating={isGenerating}
               onCopyMessage={handleCopyMessage}
-              onEditUserMessage={(id, text) => void handleEditUserMessage(id, text)}
-              onContinue={(id) => void handleContinueMessage(id)}
-              onRegenerate={(id) => void handleRegenerateOrRetry(id)}
-              onRetry={(id) => void handleRegenerateOrRetry(id)}
-              onFeedback={(id, fb) => void handleFeedback(id, fb)}
+              onEditUserMessage={handleEditUserMessageCb}
+              onContinue={handleContinueCb}
+              onRegenerate={handleRegenerateCb}
+              onRetry={handleRegenerateCb}
+              onFeedback={handleFeedbackCb}
               onToast={showToast}
             />
           )}
@@ -1238,22 +1392,21 @@ export default function App() {
         <Composer
           value={composerValue}
           onChange={setComposerValue}
+          attachments={pendingAttachments}
+          onAddFiles={handleAddFilesCb}
+          onRemoveAttachment={handleRemoveAttachment}
           enterToSend={settings.enterToSend}
           isGenerating={isGenerating}
           activeStatus={activeModelStatus}
           activeModelName={activeModel?.name ?? null}
           isOnline={isOnline}
           contextInfoText={contextInfoText}
-          onSend={(text) => void handleSendMessage(text)}
+          onSend={handleSendFromComposer}
           onStop={stopGeneration}
-          onOpenModelLibrary={() => setModelLibraryOpen(true)}
-          onImportConversations={() => importConvsInputRef.current?.click()}
-          onInsertPrompt={(text) => setComposerValue(text)}
-          onToggleTimestamps={() => {
-            handleUpdateSetting('showTimestamps', !settings.showTimestamps);
-            showToast(settings.showTimestamps ? 'Timestamps hidden' : 'Timestamps shown');
-          }}
-          onToast={showToast}
+          onOpenModelLibrary={handleOpenModelLibraryQuick}
+          onImportConversations={handleTriggerImportConvs}
+          onInsertPrompt={handleInsertPromptCb}
+          onToggleTimestamps={handleToggleTimestampsCb}
           onOpenMenu={openMenu}
         />
       </main>

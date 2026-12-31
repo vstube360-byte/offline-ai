@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { memo, useState, type ReactNode } from 'react';
 import { getCodeFileMeta } from '../lib/codeDownload.ts';
 import { downloadFile } from '../lib/storage.ts';
 import { tokenizeCode } from '../lib/syntax.ts';
@@ -11,7 +11,7 @@ interface CodeBlockProps {
   onToast: (message: string) => void;
 }
 
-function CodeBlock({ language, code, syntaxHighlighting, onToast }: CodeBlockProps) {
+const CodeBlock = memo(function CodeBlock({ language, code, syntaxHighlighting, onToast }: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -76,7 +76,7 @@ function CodeBlock({ language, code, syntaxHighlighting, onToast }: CodeBlockPro
       </pre>
     </div>
   );
-}
+});
 
 function isSafeUrl(rawUrl: string): boolean {
   try {
@@ -140,7 +140,7 @@ interface MarkdownContentProps {
   onToast: (message: string) => void;
 }
 
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   content,
   markdownEnabled,
   syntaxHighlighting,
@@ -326,4 +326,4 @@ export function MarkdownContent({
   }
 
   return <>{blocks}</>;
-}
+});

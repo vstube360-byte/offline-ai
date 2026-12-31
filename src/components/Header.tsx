@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { ActiveModelStatus, DropdownMenuItem } from '../types.ts';
 import {
   ChevronDownIcon,
@@ -26,7 +27,7 @@ interface HeaderProps {
   onClearConversation: () => void;
 }
 
-export function Header({
+export const Header = memo(function Header({
   title,
   activeModelName,
   activeStatus,
@@ -184,4 +185,4 @@ export function Header({
       </div>
     </header>
   );
-}
+});
