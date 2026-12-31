@@ -125,6 +125,9 @@ export default function App() {
   const activeConversationIdRef = useRef<string | null>(null);
   const importConvsInputRef = useRef<HTMLInputElement | null>(null);
   const importSettingsInputRef = useRef<HTMLInputElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   useEffect(() => {
     activeConversationIdRef.current = activeConversationId;
@@ -248,13 +251,39 @@ export default function App() {
     };
   }, [refreshStats, showToast]);
 
-  // Auto-scroll when messages change
+  // Only auto-scroll while the user hasn't scrolled away from the bottom
   useEffect(() => {
-    if (!settings.autoScroll) return;
+    if (!settings.autoScroll || !shouldAutoScrollRef.current) return;
     const container = scrollContainerRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
+    lastScrollTopRef.current = container.scrollTop;
   }, [messages, settings.autoScroll]);
+
+  const handleChatScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const currentTop = el.scrollTop;
+    const distanceFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    const scrolledUp = currentTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = currentTop;
+
+    if (distanceFromBottom <= 80) {
+      shouldAutoScrollRef.current = true;
+      setShowScrollToBottom(false);
+    } else if (scrolledUp || distanceFromBottom > 120) {
+      shouldAutoScrollRef.current = false;
+      setShowScrollToBottom(true);
+    }
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    shouldAutoScrollRef.current = true;
+    setShowScrollToBottom(false);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, []);
 
   const stopGeneration = useCallback(() => {
     modelManager.stop();
@@ -649,6 +678,8 @@ export default function App() {
 
       await saveMessage(userMsg);
       await saveMessage(assistantMsg);
+      shouldAutoScrollRef.current = true;
+      setShowScrollToBottom(false);
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
       await refreshStats();
 
@@ -1167,7 +1198,12 @@ export default function App() {
           onClearConversation={handleClearCurrentConversation}
         />
 
-        <div ref={scrollContainerRef} id="chatScrollContainer" className="chat-scroll-container">
+        <div
+          ref={scrollContainerRef}
+          id="chatScrollContainer"
+          className="chat-scroll-container"
+          onScroll={handleChatScroll}
+        >
           {messages.length === 0 ? (
             <EmptyState onSelectPrompt={(prompt) => void handleSendMessage(prompt)} />
           ) : (
@@ -1185,6 +1221,19 @@ export default function App() {
             />
           )}
         </div>
+
+        {showScrollToBottom && messages.length > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'center', marginTop: -40, marginBottom: 8, position: 'relative', zIndex: 10, pointerEvents: 'none' }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ pointerEvents: 'auto', minHeight: 32, padding: '0 14px', boxShadow: '0 4px 14px rgba(0,0,0,0.35)' }}
+              onClick={scrollToBottom}
+            >
+              ↓ Scroll to bottom
+            </button>
+          </div>
+        )}
 
         <Composer
           value={composerValue}

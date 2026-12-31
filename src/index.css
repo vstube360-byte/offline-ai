@@ -1190,16 +1190,21 @@
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
     background-color: var(--bg-code);
-    overflow: hidden;
+    overflow: visible;
   }
 
   .code-block-header {
+    position: sticky;
+    top: 0;
+    z-index: 4;
     display: flex;
     align-items: center;
     justify-content: space-between;
     padding: 6px 12px;
     background-color: var(--bg-code-header);
     border-bottom: 1px solid var(--border-subtle);
+    border-top-left-radius: var(--radius-sm);
+    border-top-right-radius: var(--radius-sm);
     font-size: var(--text-xs);
     color: var(--text-secondary);
   }
@@ -1235,6 +1240,8 @@
   .code-block pre {
     margin: 0;
     padding: 12px 14px;
+    border-bottom-left-radius: var(--radius-sm);
+    border-bottom-right-radius: var(--radius-sm);
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     font-family: var(--font-mono);

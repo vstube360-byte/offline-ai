@@ -40,6 +40,7 @@ import {
   validateSettingsImport,
 } from '../src/lib/storage.ts';
 import { deriveConversationTitle } from '../src/lib/title.ts';
+import { getCodeFileMeta } from '../src/lib/codeDownload.ts';
 import type { ChatMessage, HardwareCapabilities, ModelConfig } from '../src/types.ts';
 
 function makeCaps(overrides: Partial<HardwareCapabilities> = {}): HardwareCapabilities {
@@ -410,4 +411,21 @@ test('modelManager.refreshCacheStatuses preserves cached status across sibling v
   } finally {
     internal.adapters.webllm.hasModelInCache = origWebLLMCheck;
   }
+});
+
+test('getCodeFileMeta resolves correct extensions and safely extracts header filenames', () => {
+  assert.equal(getCodeFileMeta('html').filename, 'index.html');
+  assert.equal(getCodeFileMeta('css').filename, 'styles.css');
+  assert.equal(getCodeFileMeta('javascript').filename, 'script.js');
+  assert.equal(getCodeFileMeta('python').filename, 'script.py');
+  assert.equal(getCodeFileMeta('typescript').filename, 'script.ts');
+  assert.equal(getCodeFileMeta('tsx').filename, 'component.tsx');
+  assert.equal(getCodeFileMeta('dockerfile').filename, 'Dockerfile');
+  assert.equal(getCodeFileMeta('unknownlang').filename, 'code.txt');
+
+  assert.equal(getCodeFileMeta('html', '<!-- landing.html -->\n<!DOCTYPE html>').filename, 'landing.html');
+  assert.equal(getCodeFileMeta('js', '// app.js\nconsole.log(1);').filename, 'app.js');
+  assert.equal(getCodeFileMeta('py', '# ../../evil.py\nprint(1)').filename, 'evil.py');
+  // Mismatched extension falls back to language default
+  assert.equal(getCodeFileMeta('html', '<!-- notes.exe -->\n<p>hi</p>').filename, 'index.html');
 });

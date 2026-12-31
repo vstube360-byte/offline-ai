@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from 'react';
+import { getCodeFileMeta } from '../lib/codeDownload.ts';
+import { downloadFile } from '../lib/storage.ts';
 import { tokenizeCode } from '../lib/syntax.ts';
-import { CheckIcon, CopyIcon } from './Icons.tsx';
+import { CheckIcon, CopyIcon, MenuIcon } from './Icons.tsx';
 
 interface CodeBlockProps {
   language: string;
@@ -23,16 +25,39 @@ function CodeBlock({ language, code, syntaxHighlighting, onToast }: CodeBlockPro
   };
 
   const displayLang = language || 'text';
+  const fileMeta = getCodeFileMeta(language, code);
+
+  const handleDownload = () => {
+    try {
+      downloadFile(fileMeta.filename, code, fileMeta.mimeType);
+      onToast(`Downloaded ${fileMeta.filename}`);
+    } catch {
+      onToast('Unable to download code');
+    }
+  };
+
   const tokens = syntaxHighlighting ? tokenizeCode(code, displayLang.toLowerCase()) : null;
 
   return (
     <div className="code-block">
       <div className="code-block-header">
         <span className="code-block-lang">{displayLang}</span>
-        <button type="button" className="code-copy-btn" onClick={handleCopy}>
-          {copied ? <CheckIcon /> : <CopyIcon />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
-        </button>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            className="code-copy-btn"
+            aria-label={`Download as ${fileMeta.filename}`}
+            title={`Download as ${fileMeta.filename}`}
+            onClick={handleDownload}
+          >
+            <MenuIcon name="download" />
+            <span>Download</span>
+          </button>
+          <button type="button" className="code-copy-btn" onClick={handleCopy}>
+            {copied ? <CheckIcon /> : <CopyIcon />}
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+        </div>
       </div>
       <pre>
         <code>
