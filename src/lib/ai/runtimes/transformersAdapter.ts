@@ -88,14 +88,18 @@ export class TransformersJSAdapter implements InferenceAdapter {
     return { ...this.status };
   }
 
-  async hasModelInCache(variant: ModelRuntimeVariant): Promise<boolean> {
-    if (typeof caches === 'undefined') return false;
+  async hasModelInCache(variant: ModelRuntimeVariant): Promise<boolean | null> {
+    if (typeof caches === 'undefined') return null;
     try {
+      const cacheNames = await caches.keys();
+      if (!cacheNames.includes('transformers-cache')) {
+        return false;
+      }
       const cache = await caches.open('transformers-cache');
       const keys = await cache.keys();
       return keys.some((req) => req.url.includes(variant.runtimeModelId));
     } catch {
-      return false;
+      return null;
     }
   }
 

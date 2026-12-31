@@ -382,3 +382,32 @@ test('modelManager refuses to generate when no model is loaded (never mocks resp
     (err: unknown) => err instanceof LocalAIError && err.code === 'NO_MODEL_LOADED'
   );
 });
+
+test('modelManager.refreshCacheStatuses preserves cached status across sibling variants and unknown errors', async () => {
+  const internal = modelManager as unknown as {
+    adapters: Record<string, { hasModelInCache?: (v: { runtimeModelId: string }) => Promise<boolean | null> }>;
+  };
+  const origWebLLMCheck = internal.adapters.webllm.hasModelInCache;
+  try {
+    // Only q4f16_1 is cached; sibling q4f32_1 is NOT cached
+    internal.adapters.webllm.hasModelInCache = async (v) =>
+      v.runtimeModelId === 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC';
+
+    await modelManager.refreshCacheStatuses();
+    const rec = modelManager.getRecord('qwen2.5-0.5b-instruct', 'webllm');
+    assert.equal(rec?.state, 'cached');
+    assert.ok(modelManager.getCachedModels().some((c) => c.model.id === 'qwen2.5-0.5b-instruct'));
+
+    // Returning null (transient inspection failure) must NOT wipe the cached record
+    internal.adapters.webllm.hasModelInCache = async () => null;
+    await modelManager.refreshCacheStatuses();
+    assert.equal(modelManager.getRecord('qwen2.5-0.5b-instruct', 'webllm')?.state, 'cached');
+
+    // Explicit false across all variants clears cached status accurately
+    internal.adapters.webllm.hasModelInCache = async () => false;
+    await modelManager.refreshCacheStatuses();
+    assert.equal(modelManager.getRecord('qwen2.5-0.5b-instruct', 'webllm')?.state, 'not-downloaded');
+  } finally {
+    internal.adapters.webllm.hasModelInCache = origWebLLMCheck;
+  }
+});

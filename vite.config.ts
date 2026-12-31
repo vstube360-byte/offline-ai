@@ -44,6 +44,8 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/*.wasm'],
           navigateFallback: 'index.html',
@@ -56,7 +58,7 @@ export default defineConfig(() => {
               options: {
                 cacheName: 'localmind-wasm-runtime',
                 expiration: {
-                  maxEntries: 12,
+                  maxEntries: 24,
                   maxAgeSeconds: 60 * 60 * 24 * 90,
                 },
                 cacheableResponse: {

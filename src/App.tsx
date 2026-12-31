@@ -32,6 +32,7 @@ import {
   importConversationsData,
   initStorage,
   loadSettings,
+  requestPersistentStorage,
   saveConversation,
   saveMessage,
   saveSettings,
@@ -208,6 +209,37 @@ export default function App() {
 
       if (initResult.fallback) {
         showToast('Using temporary memory storage (IndexedDB unavailable)');
+      }
+
+      // Restore the last used cached model automatically on refresh (zero network required)
+      if (!cancelled && loadedSettings.selectedModelId && loadedSettings.selectedRuntime) {
+        const rec = modelManager.getRecord(
+          loadedSettings.selectedModelId,
+          loadedSettings.selectedRuntime
+        );
+        const isCached = rec?.state === 'cached' || rec?.state === 'downloaded';
+        if (isCached && !modelManager.isModelLoaded()) {
+          const compat = modelManager.getCompatibility(loadedSettings.selectedModelId);
+          if (compat && (compat.level === 'recommended' || compat.level === 'compatible')) {
+            try {
+              await modelManager.loadModel(
+                loadedSettings.selectedModelId,
+                loadedSettings.selectedRuntime,
+                { contextLength: loadedSettings.generation.contextLength }
+              );
+              if (!cancelled) {
+                await refreshStats();
+              }
+            } catch (err) {
+              if (!cancelled) {
+                const normalized = normalizeAIError(err);
+                if (normalized.code !== 'ABORTED') {
+                  showToast(`Cached model ready — tap header to reload (${normalized.message})`);
+                }
+              }
+            }
+          }
+        }
       }
     })();
 
@@ -1019,6 +1051,23 @@ export default function App() {
   const activeModel = activeModelStatus.modelId
     ? models.find((m) => m.id === activeModelStatus.modelId) ?? null
     : null;
+  const cachedReadyEntry = useMemo(() => {
+    if (activeModelStatus.state === 'loaded') return null;
+    if (settings.selectedModelId && settings.selectedRuntime) {
+      const rec = modelManager.getRecord(settings.selectedModelId, settings.selectedRuntime);
+      if (rec && (rec.state === 'cached' || rec.state === 'downloaded')) {
+        const model = models.find((m) => m.id === settings.selectedModelId);
+        if (model) {
+          return { model, runtime: settings.selectedRuntime };
+        }
+      }
+    }
+    const allCached = modelManager.getCachedModels();
+    if (allCached.length > 0) {
+      return { model: allCached[0].model, runtime: allCached[0].runtime };
+    }
+    return null;
+  }, [activeModelStatus.state, models, settings.selectedModelId, settings.selectedRuntime]);
   const activeRuntimeCapabilities = useMemo(() => {
     if (!activeModelStatus.runtime) return null;
     return modelManager.getRuntimeCapabilities(activeModelStatus.runtime);
@@ -1035,7 +1084,9 @@ export default function App() {
       ? `${activeModel.name} · ${activeModelStatus.backend?.toUpperCase() ?? ''}`
       : activeModelStatus.state === 'downloading' || activeModelStatus.state === 'loading'
         ? `Loading ${Math.round(activeModelStatus.progress * 100)}%`
-        : 'No model connected';
+        : cachedReadyEntry
+          ? `${cachedReadyEntry.model.name} (Cached)`
+          : 'No model connected';
 
   return (
     <div id="appShell" className={`app-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}>
@@ -1097,6 +1148,10 @@ export default function App() {
           title={headerTitle}
           activeModelName={activeModel?.name ?? null}
           activeStatus={activeModelStatus}
+          cachedModelName={cachedReadyEntry?.model.name ?? null}
+          cachedModelId={cachedReadyEntry?.model.id ?? null}
+          cachedRuntime={cachedReadyEntry?.runtime ?? null}
+          onLoadCachedModel={(modelId, runtime) => void handleLoadModel(modelId, runtime)}
           onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
           onNewChat={handleNewChat}
           onOpenModelLibrary={() => {
@@ -1204,6 +1259,15 @@ export default function App() {
         onImportConversations={() => importConvsInputRef.current?.click()}
         onExportSettings={handleExportSettings}
         onImportSettings={() => importSettingsInputRef.current?.click()}
+        onRequestPersistentStorage={async () => {
+          const granted = await requestPersistentStorage();
+          await refreshStats();
+          showToast(
+            granted
+              ? 'Persistent storage enabled to protect cached models'
+              : 'Browser declined persistent storage (export important chats regularly)'
+          );
+        }}
         onClearAll={handleClearAll}
       />
 

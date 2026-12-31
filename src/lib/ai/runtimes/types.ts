@@ -38,6 +38,6 @@ export interface InferenceAdapter {
   unload(): Promise<void>;
   getStatus(): ActiveModelStatus;
   getCapabilities(): RuntimeCapabilities;
-  hasModelInCache?(variant: ModelRuntimeVariant): Promise<boolean>;
+  hasModelInCache?(variant: ModelRuntimeVariant): Promise<boolean | null>;
   deleteModelCache?(variant: ModelRuntimeVariant): Promise<void>;
 }

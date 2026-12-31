@@ -10,6 +10,10 @@ interface HeaderProps {
   title: string;
   activeModelName: string | null;
   activeStatus: ActiveModelStatus;
+  cachedModelName?: string | null;
+  cachedModelId?: string | null;
+  cachedRuntime?: import('../types.ts').RuntimeId | null;
+  onLoadCachedModel?: (modelId: string, runtime: import('../types.ts').RuntimeId) => void;
   onToggleSidebar: () => void;
   onNewChat: () => void;
   onOpenModelLibrary: () => void;
@@ -26,6 +30,10 @@ export function Header({
   title,
   activeModelName,
   activeStatus,
+  cachedModelName,
+  cachedModelId,
+  cachedRuntime,
+  onLoadCachedModel,
   onToggleSidebar,
   onNewChat,
   onOpenModelLibrary,
@@ -39,12 +47,15 @@ export function Header({
 }: HeaderProps) {
   const isLoaded = activeStatus.state === 'loaded' && activeModelName;
   const isLoading = activeStatus.state === 'loading' || activeStatus.state === 'downloading';
+  const hasCachedReady = !isLoaded && !isLoading && Boolean(cachedModelName && cachedModelId && cachedRuntime);
 
   const selectorLabel = isLoaded
     ? `${activeModelName} (${activeStatus.runtime === 'webllm' ? 'WebLLM' : activeStatus.runtime === 'transformers' ? 'TF.js' : 'ONNX'})`
     : isLoading
       ? `Loading ${Math.round(activeStatus.progress * 100)}%`
-      : 'No model connected';
+      : hasCachedReady
+        ? `${cachedModelName} (Cached)`
+        : 'No model connected';
 
   return (
     <header className="chat-header">
@@ -90,6 +101,27 @@ export function Header({
                     icon: 'trash',
                     danger: true,
                     onClick: onUnloadModel,
+                  },
+                ],
+                'modelSelectorBtn'
+              );
+            } else if (hasCachedReady && cachedModelId && cachedRuntime && onLoadCachedModel) {
+              onOpenMenu(
+                e.currentTarget,
+                [
+                  {
+                    note: `Cached offline: ${cachedModelName} (${cachedRuntime.toUpperCase()})`,
+                  },
+                  { divider: true },
+                  {
+                    label: 'Load cached model',
+                    icon: 'cpu',
+                    onClick: () => onLoadCachedModel(cachedModelId, cachedRuntime),
+                  },
+                  {
+                    label: 'Open Model Library',
+                    icon: 'sliders',
+                    onClick: onOpenModelLibrary,
                   },
                 ],
                 'modelSelectorBtn'

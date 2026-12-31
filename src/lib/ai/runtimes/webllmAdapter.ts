@@ -80,8 +80,8 @@ export class WebLLMAdapter implements InferenceAdapter {
     return { ...this.status };
   }
 
-  async hasModelInCache(variant: ModelRuntimeVariant): Promise<boolean> {
-    if (typeof caches === 'undefined') return false;
+  async hasModelInCache(variant: ModelRuntimeVariant): Promise<boolean | null> {
+    if (typeof caches === 'undefined') return null;
     try {
       const cacheNames = await caches.keys();
       if (!cacheNames.includes('webllm/model')) {
@@ -90,7 +90,7 @@ export class WebLLMAdapter implements InferenceAdapter {
       const { hasModelInCache, prebuiltAppConfig } = await loadWebLLM();
       return await hasModelInCache(variant.runtimeModelId, prebuiltAppConfig);
     } catch {
-      return false;
+      return null;
     }
   }
 

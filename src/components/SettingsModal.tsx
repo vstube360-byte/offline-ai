@@ -38,6 +38,7 @@ interface SettingsModalProps {
   onImportConversations: () => void;
   onExportSettings: () => void;
   onImportSettings: () => void;
+  onRequestPersistentStorage: () => Promise<void>;
   onClearAll: () => void;
 }
 
@@ -65,6 +66,7 @@ export function SettingsModal({
   onImportConversations,
   onExportSettings,
   onImportSettings,
+  onRequestPersistentStorage,
   onClearAll,
 }: SettingsModalProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -388,16 +390,27 @@ export function SettingsModal({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <span className="setting-label">Storage engine &amp; Safari notice</span>
+                    <span className="setting-label">Storage engine &amp; persistence</span>
                     <span className="setting-desc">
                       {stats.usingFallback
                         ? 'Temporary in-memory storage (IndexedDB unavailable).'
                         : 'IndexedDB v2 + Cache API on this device. Cached models: ' + (stats.cachedModelCount ?? 0) + '.'}
                       {stats.quotaBytes ? ` Quota: ${formatBytes(stats.quotaBytes)}` : ''}
                       {stats.usageBytes ? ` · Total site usage: ${formatBytes(stats.usageBytes)}` : ''}
-                      {' '}Safari may evict cached website data under device storage pressure.
+                      {stats.persisted === true
+                        ? ' · Protected (persistent storage granted).'
+                        : ' · Best-effort (Safari may evict cached website data under storage pressure).'}
                     </span>
                   </div>
+                  {stats.persisted !== true && !stats.usingFallback && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void onRequestPersistentStorage()}
+                    >
+                      Protect Storage
+                    </button>
+                  )}
                 </div>
 
                 <div className="setting-row">

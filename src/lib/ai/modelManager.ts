@@ -15,6 +15,7 @@ import {
   deleteModelRecord,
   getAllModelRecords,
   getCustomModels,
+  requestPersistentStorage,
   saveModelRecord,
 } from '../storage.ts';
 import { detectHardwareCapabilities } from './capabilities.ts';
@@ -171,34 +172,75 @@ class ModelManager {
     return this.activeAdapter !== null && this.status.state === 'loaded';
   }
 
+  getCachedModels(): { model: ModelConfig; runtime: RuntimeId; record: ModelRecord }[] {
+    const results: { model: ModelConfig; runtime: RuntimeId; record: ModelRecord }[] = [];
+    for (const rec of this.records.values()) {
+      if (rec.state === 'cached' || rec.state === 'downloaded' || rec.state === 'loaded') {
+        const model = getModelById(rec.modelId);
+        if (model) {
+          results.push({ model, runtime: rec.runtime, record: rec });
+        }
+      }
+    }
+    return results.sort((a, b) => b.record.lastUpdatedAt - a.record.lastUpdatedAt);
+  }
+
   async refreshCacheStatuses(): Promise<void> {
     for (const model of getAllRegisteredModels()) {
+      // Group variants by runtime so a non-cached sibling variant (e.g. q4f32_1)
+      // NEVER overwrites a cached variant (e.g. q4f16_1) back to 'not-downloaded'.
+      const byRuntime = new Map<RuntimeId, ModelRuntimeVariant[]>();
       for (const variant of model.variants) {
-        const adapter = this.adapters[variant.runtime];
+        const list = byRuntime.get(variant.runtime) ?? [];
+        list.push(variant);
+        byRuntime.set(variant.runtime, list);
+      }
+
+      for (const [runtime, variants] of byRuntime.entries()) {
+        const adapter = this.adapters[runtime];
         if (!adapter.hasModelInCache) continue;
-        const cached = await adapter.hasModelInCache(variant);
-        const key = this.recordKey(model.id, variant.runtime);
+
+        let anyCached = false;
+        let anyUnknown = false;
+        let cachedVariant: ModelRuntimeVariant | null = null;
+
+        for (const variant of variants) {
+          const result = await adapter.hasModelInCache(variant);
+          if (result === true) {
+            anyCached = true;
+            cachedVariant = variant;
+            break;
+          }
+          if (result === null) {
+            anyUnknown = true;
+          }
+        }
+
+        const key = this.recordKey(model.id, runtime);
         const existing = this.records.get(key);
-        if (cached) {
+
+        if (anyCached) {
           const isCurrentlyLoaded =
             this.status.modelId === model.id &&
-            this.status.runtime === variant.runtime &&
+            this.status.runtime === runtime &&
             this.status.state === 'loaded';
+          const estBytes =
+            (cachedVariant?.approxDownloadMB ?? variants[0].approxDownloadMB) * 1024 * 1024;
           const nextRec: ModelRecord = {
             modelId: model.id,
-            runtime: variant.runtime,
+            runtime,
             state: isCurrentlyLoaded ? 'loaded' : 'cached',
-            downloadedBytes: existing?.downloadedBytes ?? variant.approxDownloadMB * 1024 * 1024,
-            totalBytes: existing?.totalBytes ?? variant.approxDownloadMB * 1024 * 1024,
+            downloadedBytes: existing?.downloadedBytes || estBytes,
+            totalBytes: existing?.totalBytes || estBytes,
             lastProgress: 1,
-            lastUpdatedAt: Date.now(),
+            lastUpdatedAt: existing?.lastUpdatedAt ?? Date.now(),
             cachedAt: existing?.cachedAt ?? Date.now(),
             isCustom: model.isCustom,
             customConfig: model.isCustom ? model : undefined,
           };
           this.records.set(key, nextRec);
           await saveModelRecord(nextRec);
-        } else if (existing && (existing.state === 'cached' || existing.state === 'downloaded')) {
+        } else if (!anyUnknown && existing && (existing.state === 'cached' || existing.state === 'downloaded')) {
           const nextRec: ModelRecord = {
             ...existing,
             state: 'not-downloaded',
@@ -302,6 +344,9 @@ class ModelManager {
     if (isAlreadyLoaded) {
       return this.getActiveStatus();
     }
+
+    // Ask browser for persistent storage before downloading weights (best-effort, non-blocking)
+    void requestPersistentStorage();
 
     // Cancel any prior in-flight load
     this.cancelLoadOrDownload();
