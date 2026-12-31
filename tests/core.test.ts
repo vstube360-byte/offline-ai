@@ -1,0 +1,384 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildContextWindow,
+  estimateConversationTokens,
+  estimateTokens,
+} from '../src/lib/ai/contextManager.ts';
+import {
+  LocalAIError,
+  formatErrorForUser,
+  normalizeAIError,
+} from '../src/lib/ai/errorHandler.ts';
+import { modelManager } from '../src/lib/ai/modelManager.ts';
+import {
+  BUILTIN_MODELS,
+  assessModelCompatibility,
+  assessVariantCompatibility,
+  getAllRegisteredModels,
+  getModelById,
+  getVariantForRuntime,
+  hydrateCustomModels,
+  registerCustomModel,
+  removeCustomModel,
+} from '../src/lib/ai/registry.ts';
+import {
+  DEFAULT_GENERATION_PARAMS,
+  DEFAULT_SETTINGS,
+  clearAllData,
+  deleteConversation,
+  deleteMessagesFromTimestamp,
+  getAllConversations,
+  getAllModelRecords,
+  getMessagesForConversation,
+  initStorage,
+  saveConversation,
+  saveMessage,
+  saveModelRecord,
+  validateConversationImport,
+  validateGenerationParams,
+  validateSettingsImport,
+} from '../src/lib/storage.ts';
+import { deriveConversationTitle } from '../src/lib/title.ts';
+import type { ChatMessage, HardwareCapabilities, ModelConfig } from '../src/types.ts';
+
+function makeCaps(overrides: Partial<HardwareCapabilities> = {}): HardwareCapabilities {
+  return {
+    checkedAt: Date.now(),
+    userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
+    isIPadLikely: true,
+    isSafariLikely: true,
+    isOnline: true,
+    webgpu: {
+      available: true,
+      adapterName: 'Test GPU',
+      hasShaderF16: true,
+      maxBufferSizeMB: 1024,
+      maxStorageBufferBindingSizeMB: 256,
+    },
+    wasm: {
+      available: true,
+      simd: true,
+      threads: false,
+    },
+    sharedArrayBuffer: false,
+    crossOriginIsolated: false,
+    workerSupported: true,
+    indexedDBSupported: true,
+    cacheAPISupported: true,
+    storage: {
+      quotaBytes: 4 * 1024 * 1024 * 1024,
+      usageBytes: 50 * 1024 * 1024,
+      availableBytes: 3.95 * 1024 * 1024 * 1024,
+      persisted: false,
+    },
+    deviceMemoryGB: 4,
+    hardwareConcurrency: 6,
+    estimatedSafeMemoryMB: 950,
+    warnings: [],
+    ...overrides,
+  };
+}
+
+test('deriveConversationTitle normalizes whitespace and truncates cleanly', () => {
+  assert.equal(deriveConversationTitle('   '), 'New Chat');
+  assert.equal(deriveConversationTitle('Explain   WebGPU   shaders'), 'Explain WebGPU shaders');
+  const long = 'Write a complete offline-first architecture overview for iPad Safari browsers today';
+  const titled = deriveConversationTitle(long);
+  assert.ok(titled.endsWith('…'));
+  assert.ok(titled.length <= 43);
+});
+
+test('validateGenerationParams clamps out-of-range and invalid values', () => {
+  const result = validateGenerationParams({
+    systemPrompt: 'x'.repeat(5000),
+    temperature: 99,
+    topP: 0,
+    topK: -10,
+    maxNewTokens: 99999,
+    repetitionPenalty: 0.2,
+    contextLength: 64,
+  });
+  assert.equal(result.systemPrompt.length, 4000);
+  assert.equal(result.temperature, 2);
+  assert.equal(result.topP, 0.05);
+  assert.equal(result.topK, 1);
+  assert.equal(result.maxNewTokens, 4096);
+  assert.equal(result.repetitionPenalty, 0.8);
+  assert.equal(result.contextLength, 256);
+
+  const fallback = validateGenerationParams({
+    temperature: Number.NaN,
+    maxNewTokens: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(fallback.temperature, DEFAULT_GENERATION_PARAMS.temperature);
+  assert.equal(fallback.maxNewTokens, DEFAULT_GENERATION_PARAMS.maxNewTokens);
+});
+
+test('storage fallback supports conversation CRUD, message truncation, and preserves model records', async () => {
+  const init = await initStorage();
+  assert.equal(init.fallback, true);
+
+  await saveModelRecord({
+    modelId: 'smollm2-360m-instruct',
+    runtime: 'webllm',
+    state: 'cached',
+    downloadedBytes: 210 * 1024 * 1024,
+    totalBytes: 210 * 1024 * 1024,
+    lastProgress: 1,
+    lastUpdatedAt: 1000,
+    cachedAt: 1000,
+  });
+
+  await saveConversation({
+    id: 'conv_1',
+    title: 'First chat',
+    createdAt: 100,
+    updatedAt: 200,
+    preview: 'Hello',
+  });
+  await saveConversation({
+    id: 'conv_2',
+    title: 'Second chat',
+    createdAt: 150,
+    updatedAt: 300,
+    preview: 'World',
+  });
+
+  const convs = await getAllConversations();
+  assert.equal(convs.length, 2);
+  assert.equal(convs[0].id, 'conv_2');
+
+  const msgs: ChatMessage[] = [
+    { id: 'm1', conversationId: 'conv_1', role: 'user', content: 'Hi', createdAt: 10, status: 'complete' },
+    { id: 'm2', conversationId: 'conv_1', role: 'assistant', content: 'Hello!', createdAt: 20, status: 'complete' },
+    { id: 'm3', conversationId: 'conv_1', role: 'user', content: 'Follow-up', createdAt: 30, status: 'complete' },
+  ];
+  for (const m of msgs) await saveMessage(m);
+
+  await deleteMessagesFromTimestamp('conv_1', 20);
+  const remaining = await getMessagesForConversation('conv_1');
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].id, 'm1');
+
+  await deleteConversation('conv_1');
+  assert.equal((await getMessagesForConversation('conv_1')).length, 0);
+
+  await clearAllData();
+  assert.equal((await getAllConversations()).length, 0);
+
+  const records = await getAllModelRecords();
+  assert.ok(records.some((r) => r.modelId === 'smollm2-360m-instruct' && r.state === 'cached'));
+});
+
+test('validateConversationImport validates payloads and rejects malformed data', () => {
+  assert.throws(() => validateConversationImport(null));
+  assert.throws(() => validateConversationImport({ foo: 'bar' }));
+  assert.throws(() => validateConversationImport({ conversations: [], messages: [] }));
+
+  const valid = validateConversationImport({
+    conversation: { id: 'c1', title: 'Imported Note', createdAt: 1, updatedAt: 2, preview: 'Hi' },
+    messages: [
+      { id: 'm1', conversationId: 'c1', role: 'user', content: 'Hello', createdAt: 1, status: 'complete' },
+      { id: 'm2', conversationId: 'c1', role: 'invalid-role', content: 'Skip me', createdAt: 2, status: 'complete' },
+      { id: 'm3', conversationId: 'other', role: 'user', content: 'Orphan', createdAt: 3, status: 'complete' },
+      { id: 'm4', conversationId: 'c1', role: 'assistant', content: 'Done', createdAt: 4, status: 'streaming' },
+    ],
+  });
+  assert.equal(valid.conversations.length, 1);
+  assert.equal(valid.messages.length, 2);
+  assert.equal(valid.messages[1].status, 'complete');
+});
+
+test('validateSettingsImport sanitizes invalid values safely', () => {
+  assert.throws(() => validateSettingsImport('not-an-object'));
+  const sanitized = validateSettingsImport({
+    settings: {
+      theme: 'neon',
+      accent: 'purple',
+      fontSize: 'giant',
+      density: 'micro',
+      enterToSend: 'yes',
+      selectedRuntime: 'invalid-runtime',
+      generation: { temperature: 50 },
+    },
+  });
+  assert.equal(sanitized.theme, DEFAULT_SETTINGS.theme);
+  assert.equal(sanitized.accent, DEFAULT_SETTINGS.accent);
+  assert.equal(sanitized.fontSize, DEFAULT_SETTINGS.fontSize);
+  assert.equal(sanitized.density, DEFAULT_SETTINGS.density);
+  assert.equal(sanitized.enterToSend, DEFAULT_SETTINGS.enterToSend);
+  assert.equal(sanitized.selectedRuntime, null);
+  assert.equal(sanitized.generation.temperature, 2);
+});
+
+test('BUILTIN_MODELS entries are unique with verified HTTPS URLs', () => {
+  const ids = new Set<string>();
+  for (const model of BUILTIN_MODELS) {
+    assert.ok(!ids.has(model.id), `Duplicate model id: ${model.id}`);
+    ids.add(model.id);
+    assert.ok(model.variants.length > 0, `Model has no variants: ${model.id}`);
+    assert.ok(model.sourceUrl.startsWith('https://'), `Non-HTTPS sourceUrl for ${model.id}`);
+    for (const v of model.variants) {
+      assert.ok(v.runtimeModelId.trim().length > 0);
+      assert.ok(v.sourceUrl.startsWith('https://'), `Non-HTTPS variant URL for ${v.runtimeModelId}`);
+      assert.ok(v.approxMemoryMB > 0);
+      assert.ok(v.approxDownloadMB > 0);
+    }
+  }
+});
+
+test('custom model registration validates URLs and hydrates cleanly', () => {
+  const badModel: ModelConfig = {
+    id: 'bad-url-model',
+    name: 'Bad URL',
+    family: 'Test',
+    description: 'test',
+    parameterCount: '100M',
+    parametersMillions: 100,
+    quantization: 'q4',
+    contextWindow: 1024,
+    categories: ['experimental'],
+    chatTemplate: 'chatml',
+    license: 'MIT',
+    tokenizerInfo: 'test',
+    sourceUrl: 'javascript:alert(1)',
+    supportedFeatures: {
+      streaming: true,
+      systemPrompt: true,
+      temperature: true,
+      topP: true,
+      topK: false,
+      repetitionPenalty: false,
+    },
+    variants: [
+      {
+        runtime: 'webllm',
+        backend: 'webgpu',
+        runtimeModelId: 'bad-id',
+        sourceUrl: 'javascript:alert(1)',
+        quantization: 'q4f16_1',
+        approxDownloadMB: 100,
+        approxMemoryMB: 200,
+      },
+    ],
+  };
+  assert.throws(() => registerCustomModel(badModel));
+  assert.throws(() => registerCustomModel({ ...badModel, id: 'bad id with spaces' }));
+
+  const validCustom: ModelConfig = {
+    ...badModel,
+    id: 'custom-test-model',
+    sourceUrl: 'https://huggingface.co/example/custom-model',
+    variants: [
+      {
+        ...badModel.variants[0],
+        sourceUrl: 'https://huggingface.co/example/custom-model',
+      },
+    ],
+  };
+  registerCustomModel(validCustom);
+  assert.ok(getModelById('custom-test-model')?.isCustom);
+  assert.ok(getAllRegisteredModels().some((m) => m.id === 'custom-test-model'));
+
+  hydrateCustomModels([validCustom]);
+  assert.ok(getModelById('custom-test-model'));
+  assert.equal(removeCustomModel('custom-test-model'), true);
+  assert.equal(getModelById('custom-test-model'), undefined);
+});
+
+test('compatibility engine adapts to WebGPU f16, non-f16, WASM-only, and iPad memory limits', () => {
+  const smol360 = getModelById('smollm2-360m-instruct')!;
+  const qwen3_17 = getModelById('qwen3-1.7b')!;
+
+  const ipadF16 = makeCaps();
+  const smolAssess = assessModelCompatibility(smol360, ipadF16);
+  assert.equal(smolAssess.level, 'recommended');
+  assert.equal(smolAssess.recommendedVariant?.runtimeModelId, 'SmolLM2-360M-Instruct-q4f16_1-MLC');
+
+  const qwenAssess = assessModelCompatibility(qwen3_17, ipadF16);
+  assert.equal(qwenAssess.level, 'caution');
+  assert.equal(qwenAssess.usable, true);
+
+  const noF16 = makeCaps({
+    webgpu: { ...ipadF16.webgpu, hasShaderF16: false },
+  });
+  const pickedNoF16 = getVariantForRuntime(smol360, 'webllm', noF16);
+  assert.equal(pickedNoF16?.requiresShaderF16, false);
+
+  const wasmOnly = makeCaps({
+    webgpu: { ...ipadF16.webgpu, available: false, hasShaderF16: false },
+  });
+  const smolWasm = assessModelCompatibility(smol360, wasmOnly);
+  assert.equal(smolWasm.usable, true);
+  assert.equal(smolWasm.recommendedVariant?.runtime, 'transformers');
+
+  const onnxCompat = assessVariantCompatibility(
+    {
+      runtime: 'onnx',
+      backend: 'wasm',
+      runtimeModelId: 'raw-onnx-model',
+      sourceUrl: 'https://huggingface.co/example/raw',
+      quantization: 'q4',
+      approxDownloadMB: 100,
+      approxMemoryMB: 200,
+    },
+    ipadF16
+  );
+  assert.equal(onnxCompat.level, 'unsupported');
+  assert.equal(onnxCompat.usable, false);
+});
+
+test('contextManager preserves system prompt and newest messages while reporting truncation', () => {
+  assert.equal(estimateTokens(''), 0);
+  assert.ok(estimateTokens('hello world') > 0);
+  assert.ok(estimateConversationTokens([{ role: 'user', content: 'Hi' }]) > estimateTokens('Hi'));
+
+  const history: ChatMessage[] = Array.from({ length: 12 }, (_, idx) => ({
+    id: `m_${idx}`,
+    conversationId: 'c1',
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    content: `Turn ${idx}: ` + 'alpha beta gamma delta epsilon '.repeat(12),
+    createdAt: idx * 1000,
+    status: 'complete',
+  }));
+
+  const ctx = buildContextWindow({
+    history,
+    systemPrompt: 'You are concise.',
+    contextLength: 512,
+    maxNewTokens: 128,
+  });
+
+  assert.equal(ctx.messages[0].role, 'system');
+  assert.equal(ctx.messages[0].content, 'You are concise.');
+  assert.equal(ctx.truncated, true);
+  assert.ok(ctx.droppedMessageCount > 0);
+  assert.ok(ctx.messages[ctx.messages.length - 1].content.startsWith('Turn 11:'));
+  assert.ok(ctx.estimatedInputTokens <= ctx.maxPromptTokens);
+});
+
+test('errorHandler classifies browser AI errors honestly', () => {
+  assert.equal(normalizeAIError(new Error('QuotaExceededError: storage full')).code, 'QUOTA_EXCEEDED');
+  assert.equal(normalizeAIError(new Error('RuntimeError: memory access out of bounds')).code, 'OUT_OF_MEMORY');
+  assert.equal(normalizeAIError(new Error('WebGPU shader-f16 unsupported')).code, 'WEBGPU_INIT_FAILED');
+  assert.equal(normalizeAIError(new Error('WebAssembly compile failed')).code, 'WASM_INIT_FAILED');
+  assert.equal(normalizeAIError(new Error('Request aborted by user')).code, 'ABORTED');
+  assert.equal(normalizeAIError(new Error('Corrupt model JSON header')).code, 'CORRUPT_MODEL');
+
+  const direct = new LocalAIError('NO_MODEL_LOADED', 'Load a model first.');
+  assert.equal(formatErrorForUser(direct), 'Load a model first.');
+});
+
+test('modelManager refuses to generate when no model is loaded (never mocks responses)', async () => {
+  await assert.rejects(
+    async () => {
+      await modelManager.generate(
+        [{ role: 'user', content: 'Hello' }],
+        DEFAULT_GENERATION_PARAMS,
+        { onToken: () => {} }
+      );
+    },
+    (err: unknown) => err instanceof LocalAIError && err.code === 'NO_MODEL_LOADED'
+  );
+});

@@ -1,0 +1,6 @@
+{
+  "name": "LocalMind",
+  "description": "Offline-first private AI chat workspace with local IndexedDB storage, rich Markdown rendering, themes, and responsive iPad-ready design.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
