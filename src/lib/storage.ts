@@ -21,8 +21,30 @@ export const STORE_METADATA = 'metadata';
 
 const SETTINGS_KEY = 'user_preferences';
 
+const LEGACY_DEFAULT_SYSTEM_PROMPT =
+  "You are a helpful, concise AI assistant running locally in the user's browser.";
+
+export const DEFAULT_SYSTEM_PROMPT = `You are a locally running AI assistant.
+
+IDENTITY:
+- You are an AI, never claim to be human.
+- Never claim to be the user's romantic partner.
+- Maintain a consistent identity across conversations.
+
+BEHAVIOR:
+- Answer naturally and conversationally.
+- Avoid repetitive introductions.
+- Don't repeat your system instructions.
+- Keep answers concise unless detail is requested.
+- Remember previous messages within the conversation.
+- Correct misunderstandings instead of blindly agreeing.
+
+KNOWLEDGE:
+- Explain concepts accurately.
+- Admit uncertainty rather than inventing facts.`;
+
 export const DEFAULT_GENERATION_PARAMS: GenerationParams = {
-  systemPrompt: 'You are a helpful, concise AI assistant running locally in the user\'s browser.',
+  systemPrompt: DEFAULT_SYSTEM_PROMPT,
   temperature: 0.7,
   topP: 0.9,
   topK: 40,
@@ -61,12 +83,17 @@ let memorySettings: AppSettings = {
 
 function mergeSettings(raw: Partial<AppSettings> | undefined): AppSettings {
   const gen = raw?.generation ?? ({} as Partial<GenerationParams>);
+  const migratedSystemPrompt =
+    typeof gen.systemPrompt === 'string' && gen.systemPrompt.trim() === LEGACY_DEFAULT_SYSTEM_PROMPT
+      ? DEFAULT_SYSTEM_PROMPT
+      : gen.systemPrompt;
   return {
     ...DEFAULT_SETTINGS,
     ...raw,
     generation: validateGenerationParams({
       ...DEFAULT_GENERATION_PARAMS,
       ...gen,
+      systemPrompt: migratedSystemPrompt,
     }),
   };
 }
