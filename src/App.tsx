@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveModelStatus,
   AppSettings,
+  CanvasDocument,
   ChatAttachment,
   ChatMessage,
   ConfirmDialogState,
   Conversation,
   ConversationDetailsInfo,
   DropdownMenuItem,
+  Folder,
   GenerationParams,
   HardwareCapabilities,
   MessageFeedback,
+  MessageVersion,
   ModelConfig,
   RuntimeId,
+  SearchMatchResult,
   SettingsTab,
   StorageStats,
   ToastItem,
@@ -32,22 +36,31 @@ import {
   getStorageStats,
   importConversationsData,
   initStorage,
+  loadFolders,
   loadSettings,
   requestPersistentStorage,
   saveConversation,
+  saveFolders,
   saveMessage,
   saveSettings,
   slugifyFilename,
   validateGenerationParams,
   validateSettingsImport,
 } from './lib/storage.ts';
-import { buildContextWindow, estimateConversationTokens, estimateTokens } from './lib/ai/contextManager.ts';
+import {
+  buildContextWindow,
+  composeSystemPrompt,
+  estimateConversationTokens,
+  estimateTokens,
+} from './lib/ai/contextManager.ts';
 import { formatErrorForUser, normalizeAIError } from './lib/ai/errorHandler.ts';
 import { modelManager } from './lib/ai/modelManager.ts';
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
+  RAG_THRESHOLD_CHARS,
   readFileAttachment,
 } from './lib/fileAttachments.ts';
+import { backgroundClient } from './lib/backgroundClient.ts';
 import { deriveConversationTitle } from './lib/title.ts';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -57,6 +70,9 @@ import { MessageList } from './components/MessageList.tsx';
 import { Composer } from './components/Composer.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
 import { ModelLibraryModal } from './components/ModelLibraryModal.tsx';
+import { CanvasPanel } from './components/CanvasPanel.tsx';
+import { FolderModal } from './components/FolderModal.tsx';
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, SearchIcon } from './components/Icons.tsx';
 import {
   ConfirmModal,
   DetailsModal,
@@ -88,12 +104,28 @@ export default function App() {
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [folders, setFolders] = useState<Folder[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [composerValue, setComposerValue] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [searchRevision, setSearchRevision] = useState(0);
+  const [searchResults, setSearchResults] = useState<{
+    matchingIds: string[] | null;
+    matchesByConv: Record<string, SearchMatchResult>;
+  }>({ matchingIds: null, matchesByConv: {} });
   const [isGenerating, setIsGenerating] = useState(false);
+
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [editingFolder, setEditingFolder] = useState<Folder | null>(null);
+  const [canvasDoc, setCanvasDoc] = useState<CanvasDocument | null>(null);
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findMatchIndex, setFindMatchIndex] = useState(0);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
 
   const [models, setModels] = useState<ModelConfig[]>(() => modelManager.getModels());
   const [activeModelStatus, setActiveModelStatus] = useState<ActiveModelStatus>(() =>
@@ -128,13 +160,18 @@ export default function App() {
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const activeConversationIdRef = useRef<string | null>(null);
   const importConvsInputRef = useRef<HTMLInputElement | null>(null);
   const importSettingsInputRef = useRef<HTMLInputElement | null>(null);
+  const allMessagesRef = useRef<{ id: string; conversationId: string; content: string }[]>([]);
+  const highlightTimerRef = useRef<number | null>(null);
   const shouldAutoScrollRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const scrollRafRef = useRef<number | null>(null);
   const streamRafRef = useRef<number | null>(null);
+  const lastStreamFrameCostRef = useRef(0);
+  const skipNextStreamFrameRef = useRef(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   useEffect(() => {
@@ -196,12 +233,22 @@ export default function App() {
     let cancelled = false;
     (async () => {
       const initResult = await initStorage();
-      const loadedSettings = await loadSettings();
-      const loadedConversations = await getAllConversations();
+      const [loadedSettings, loadedConversations, loadedFolders, allMsgs] = await Promise.all([
+        loadSettings(),
+        getAllConversations(),
+        loadFolders(),
+        getAllMessages(),
+      ]);
       if (cancelled) return;
 
+      allMessagesRef.current = allMsgs.map((m) => ({
+        id: m.id,
+        conversationId: m.conversationId,
+        content: m.content,
+      }));
       setSettings(loadedSettings);
       setConversations(loadedConversations);
+      setFolders(loadedFolders);
       if (loadedConversations.length > 0) {
         const firstId = loadedConversations[0].id;
         setActiveConversationId(firstId);
@@ -277,7 +324,76 @@ export default function App() {
     return () => {
       if (scrollRafRef.current !== null) window.cancelAnimationFrame(scrollRafRef.current);
       if (streamRafRef.current !== null) window.cancelAnimationFrame(streamRafRef.current);
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
     };
+  }, []);
+
+  // Run full-text search across all chats off the UI thread via background.worker.ts
+  useEffect(() => {
+    const q = deferredSearchQuery.trim();
+    if (!q) {
+      setSearchResults({ matchingIds: null, matchesByConv: {} });
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const convSnap = conversations.map((c) => ({
+        id: c.id,
+        title: c.title,
+        preview: c.preview,
+      }));
+      void backgroundClient
+        .search(q, convSnap, allMessagesRef.current)
+        .then((res) => {
+          if (cancelled) return;
+          startTransition(() => {
+            setSearchResults({
+              matchingIds: res.matchingConversationIds,
+              matchesByConv: res.matchesByConversation,
+            });
+          });
+        });
+    }, 110);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [deferredSearchQuery, conversations, searchRevision]);
+
+  const upsertSearchIndexMessage = useCallback((msg: ChatMessage) => {
+    const entry = { id: msg.id, conversationId: msg.conversationId, content: msg.content };
+    const idx = allMessagesRef.current.findIndex((m) => m.id === msg.id);
+    if (idx === -1) {
+      allMessagesRef.current.push(entry);
+    } else {
+      allMessagesRef.current[idx] = entry;
+    }
+    setSearchRevision((r) => r + 1);
+  }, []);
+
+  const flashHighlightMessage = useCallback((messageId: string) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedMessageId(messageId);
+    window.setTimeout(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(messageId)
+        : messageId.replace(/"/g, '\\"');
+      const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+      if (target) {
+        shouldAutoScrollRef.current = false;
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 50);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 2400);
   }, []);
 
   const handleChatScroll = useCallback(() => {
@@ -486,18 +602,19 @@ export default function App() {
   }, [isNarrowViewport, stopGeneration]);
 
   const handleSelectConversation = useCallback(
-    async (id: string) => {
-      if (id === activeConversationId) {
-        if (isNarrowViewport) setSidebarCollapsed(true);
-        return;
+    async (id: string, targetMessageId?: string) => {
+      if (id !== activeConversationId) {
+        stopGeneration();
+        setActiveConversationId(id);
+        const loaded = await getMessagesForConversation(id);
+        setMessages(loaded);
       }
-      stopGeneration();
-      setActiveConversationId(id);
-      const loaded = await getMessagesForConversation(id);
-      setMessages(loaded);
       if (isNarrowViewport) setSidebarCollapsed(true);
+      if (targetMessageId) {
+        flashHighlightMessage(targetMessageId);
+      }
     },
-    [activeConversationId, isNarrowViewport, stopGeneration]
+    [activeConversationId, flashHighlightMessage, isNarrowViewport, stopGeneration]
   );
 
   const runInferenceStream = useCallback(
@@ -507,12 +624,14 @@ export default function App() {
       historyForPrompt,
       baseContent = '',
       previousOutputTokens = 0,
+      preserveVersionsFrom,
     }: {
       conversation: Conversation;
       assistantMsg: ChatMessage;
       historyForPrompt: ChatMessage[];
       baseContent?: string;
       previousOutputTokens?: number;
+      preserveVersionsFrom?: MessageVersion[];
     }) => {
       stopGeneration();
 
@@ -546,11 +665,58 @@ export default function App() {
         activeModel?.contextWindow ?? settings.generation.contextLength
       );
 
+      // Local RAG: offload chunking & BM25 passage ranking for large docs to background.worker.ts
+      const latestUserQuery =
+        [...historyForPrompt].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const largeDocs: { id: string; text: string }[] = [];
+      for (const m of historyForPrompt) {
+        if (m.role !== 'user' || !m.attachments) continue;
+        for (const att of m.attachments) {
+          if (att.kind !== 'image' && att.content.length > RAG_THRESHOLD_CHARS) {
+            largeDocs.push({ id: att.id, text: att.content });
+          }
+        }
+      }
+
+      let ragOverrides:
+        | Record<string, { excerpt: string; totalChunks: number; selectedChunks: number }>
+        | undefined;
+      if (largeDocs.length > 0) {
+        const ragBudgetChars = Math.max(1800, Math.min(6000, Math.floor(contextBudget * 2.2)));
+        const retrieved = await backgroundClient.retrieveRagExcerpts(
+          largeDocs,
+          latestUserQuery,
+          ragBudgetChars
+        );
+        if (controller.signal.aborted) {
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+          setIsGenerating(false);
+          return;
+        }
+        const usedAny = Object.values(retrieved).some((r) => r.usedRag);
+        if (usedAny) {
+          ragOverrides = retrieved;
+          showToast('Smart file search selected the most relevant passages locally');
+        }
+      }
+
+      const activeFolder = conversation.folderId
+        ? folders.find((f) => f.id === conversation.folderId)
+        : undefined;
+      const effectiveSystemPrompt = composeSystemPrompt({
+        basePrompt: settings.generation.systemPrompt,
+        folderPrompt: activeFolder?.systemPrompt,
+        memories: settings.memoryEnabled ? settings.memories.map((m) => m.text) : [],
+      });
+
       const context = buildContextWindow({
         history: historyForPrompt,
-        systemPrompt: settings.generation.systemPrompt,
+        systemPrompt: effectiveSystemPrompt,
         contextLength: contextBudget,
         maxNewTokens: settings.generation.maxNewTokens,
+        ragOverrides,
       });
 
       if (context.truncated) {
@@ -568,6 +734,9 @@ export default function App() {
 
       let partialContent = '';
       let pendingFrameContent: string | null = null;
+      lastStreamFrameCostRef.current = 0;
+      skipNextStreamFrameRef.current = false;
+
       const cancelStreamFrame = () => {
         if (streamRafRef.current !== null) {
           window.cancelAnimationFrame(streamRafRef.current);
@@ -576,28 +745,47 @@ export default function App() {
         pendingFrameContent = null;
       };
 
+      const scheduleStreamCommit = () => {
+        if (streamRafRef.current !== null) return;
+        streamRafRef.current = window.requestAnimationFrame(() => {
+          streamRafRef.current = null;
+          // Adaptive throttle: if the previous commit exceeded a 16ms frame budget,
+          // coalesce tokens for one extra frame (~30fps) so scrolling & gestures stay smooth.
+          if (skipNextStreamFrameRef.current) {
+            skipNextStreamFrameRef.current = false;
+            if (pendingFrameContent !== null) scheduleStreamCommit();
+            return;
+          }
+          const merged = pendingFrameContent;
+          pendingFrameContent = null;
+          if (merged === null) return;
+          if (activeConversationIdRef.current === conversation.id) {
+            const startMs = typeof performance !== 'undefined' ? performance.now() : 0;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsg.id
+                  ? { ...m, content: merged, status: 'streaming' }
+                  : m
+              )
+            );
+            if (typeof performance !== 'undefined') {
+              const elapsed = performance.now() - startMs;
+              lastStreamFrameCostRef.current = elapsed;
+              if (elapsed > 16) {
+                skipNextStreamFrameRef.current = true;
+              }
+            }
+          }
+        });
+      };
+
       try {
         const result = await modelManager.generate(context.messages, effectiveParams, {
           signal: controller.signal,
           onToken: (partial) => {
             partialContent = partial;
             pendingFrameContent = baseContent + partial;
-            if (streamRafRef.current !== null) return;
-            streamRafRef.current = window.requestAnimationFrame(() => {
-              streamRafRef.current = null;
-              const merged = pendingFrameContent;
-              pendingFrameContent = null;
-              if (merged === null) return;
-              if (activeConversationIdRef.current === conversation.id) {
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.id === assistantMsg.id
-                      ? { ...m, content: merged, status: 'streaming' }
-                      : m
-                  )
-                );
-              }
-            });
+            scheduleStreamCommit();
           },
         });
         cancelStreamFrame();
@@ -610,6 +798,25 @@ export default function App() {
           outputTokens: totalOutputTokens > 0 ? totalOutputTokens : undefined,
         };
 
+        const versionPatch =
+          preserveVersionsFrom && preserveVersionsFrom.length > 0
+            ? (() => {
+                const nextStatus = result.stopped ? 'stopped' : 'complete';
+                const nextVersions: MessageVersion[] = [
+                  ...preserveVersionsFrom,
+                  {
+                    content: finalText,
+                    status: nextStatus,
+                    modelId: statusSnap.modelId ?? undefined,
+                    runtime: statusSnap.runtime ?? undefined,
+                    metrics: mergedMetrics,
+                    createdAt: Date.now(),
+                  },
+                ];
+                return { versions: nextVersions, activeVersionIndex: nextVersions.length - 1 };
+              })()
+            : {};
+
         const finalMsg: ChatMessage = {
           ...assistantMsg,
           content: finalText,
@@ -618,8 +825,10 @@ export default function App() {
           runtime: statusSnap.runtime ?? undefined,
           metrics: mergedMetrics,
           estimatedTokens: estimateTokens(finalText),
+          ...versionPatch,
         };
         await saveMessage(finalMsg);
+        upsertSearchIndexMessage(finalMsg);
 
         if (!result.stopped && result.metrics.finishReason === 'length') {
           showToast(
@@ -651,6 +860,22 @@ export default function App() {
         const normalized = normalizeAIError(err, 'GENERATION_FAILED');
         const mergedPartial = baseContent + partialContent;
         if (normalized.code === 'ABORTED') {
+          const stoppedVersions =
+            preserveVersionsFrom && preserveVersionsFrom.length > 0 && mergedPartial.trim()
+              ? (() => {
+                  const nextVersions: MessageVersion[] = [
+                    ...preserveVersionsFrom,
+                    {
+                      content: mergedPartial,
+                      status: 'stopped',
+                      modelId: statusSnap.modelId ?? undefined,
+                      runtime: statusSnap.runtime ?? undefined,
+                      createdAt: Date.now(),
+                    },
+                  ];
+                  return { versions: nextVersions, activeVersionIndex: nextVersions.length - 1 };
+                })()
+              : {};
           const stoppedMsg: ChatMessage = {
             ...assistantMsg,
             content: mergedPartial,
@@ -658,8 +883,10 @@ export default function App() {
             modelId: statusSnap.modelId ?? undefined,
             runtime: statusSnap.runtime ?? undefined,
             estimatedTokens: estimateTokens(mergedPartial),
+            ...stoppedVersions,
           };
           await saveMessage(stoppedMsg);
+          upsertSearchIndexMessage(stoppedMsg);
           if (activeConversationIdRef.current === conversation.id) {
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantMsg.id ? stoppedMsg : m))
@@ -690,7 +917,16 @@ export default function App() {
         await refreshStats();
       }
     },
-    [refreshStats, settings.generation, showToast, stopGeneration]
+    [
+      folders,
+      refreshStats,
+      settings.generation,
+      settings.memories,
+      settings.memoryEnabled,
+      showToast,
+      stopGeneration,
+      upsertSearchIndexMessage,
+    ]
   );
 
   const handleSendMessage = useCallback(
@@ -781,6 +1017,7 @@ export default function App() {
 
       await saveMessage(userMsg);
       await saveMessage(assistantMsg);
+      upsertSearchIndexMessage(userMsg);
       shouldAutoScrollRef.current = true;
       setShowScrollToBottom(false);
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
@@ -800,6 +1037,7 @@ export default function App() {
       pendingAttachments,
       refreshStats,
       runInferenceStream,
+      upsertSearchIndexMessage,
     ]
   );
 
@@ -824,9 +1062,12 @@ export default function App() {
       // Remove messages strictly after this edited user message and regenerate from the edited turn
       const subsequent = messages.slice(idx + 1);
       if (subsequent.length > 0) {
+        const dropIds = new Set(subsequent.map((m) => m.id));
+        allMessagesRef.current = allMessagesRef.current.filter((m) => !dropIds.has(m.id));
         await deleteMessagesFromTimestamp(activeConversationId, subsequent[0].createdAt);
       }
       await saveMessage(updatedUserMsg);
+      upsertSearchIndexMessage(updatedUserMsg);
 
       const statusSnap = modelManager.getActiveStatus();
       const newAssistantMsg: ChatMessage = {
@@ -850,7 +1091,7 @@ export default function App() {
         historyForPrompt,
       });
     },
-    [activeConversationId, conversations, isGenerating, messages, runInferenceStream]
+    [activeConversationId, conversations, isGenerating, messages, runInferenceStream, upsertSearchIndexMessage]
   );
 
   const handleRegenerateOrRetry = useCallback(
@@ -866,9 +1107,26 @@ export default function App() {
       const hasUserTurn = historyForPrompt.some((m) => m.role === 'user');
       if (!hasUserTurn) return;
 
+      const existing = messages[idx];
+      const priorVersions: MessageVersion[] =
+        existing.versions && existing.versions.length > 0
+          ? [...existing.versions]
+          : existing.content.trim().length > 0 && existing.status !== 'error'
+            ? [
+                {
+                  content: existing.content,
+                  status: existing.status,
+                  modelId: existing.modelId,
+                  runtime: existing.runtime,
+                  metrics: existing.metrics,
+                  createdAt: existing.createdAt,
+                },
+              ]
+            : [];
+
       const statusSnap = modelManager.getActiveStatus();
       const resetAssistantMsg: ChatMessage = {
-        ...messages[idx],
+        ...existing,
         content: '',
         status: 'streaming',
         errorMessage: undefined,
@@ -876,6 +1134,9 @@ export default function App() {
         createdAt: Date.now(),
         modelId: statusSnap.modelId ?? undefined,
         runtime: statusSnap.runtime ?? undefined,
+        ...(priorVersions.length > 0
+          ? { versions: priorVersions, activeVersionIndex: priorVersions.length }
+          : {}),
       };
       await saveMessage(resetAssistantMsg);
       setMessages((prev) =>
@@ -886,9 +1147,33 @@ export default function App() {
         conversation: targetConversation,
         assistantMsg: resetAssistantMsg,
         historyForPrompt,
+        preserveVersionsFrom: priorVersions.length > 0 ? priorVersions : undefined,
       });
     },
     [activeConversationId, conversations, isGenerating, messages, runInferenceStream]
+  );
+
+  const handleSwitchVersion = useCallback(
+    async (assistantMessageId: string, nextIndex: number) => {
+      if (isGenerating) return;
+      const target = messages.find((m) => m.id === assistantMessageId);
+      if (!target || !target.versions || target.versions.length === 0) return;
+      const clamped = Math.max(0, Math.min(target.versions.length - 1, nextIndex));
+      const chosen = target.versions[clamped];
+      const updated: ChatMessage = {
+        ...target,
+        content: chosen.content,
+        modelId: chosen.modelId,
+        runtime: chosen.runtime,
+        metrics: chosen.metrics,
+        estimatedTokens: estimateTokens(chosen.content),
+        activeVersionIndex: clamped,
+      };
+      await saveMessage(updated);
+      upsertSearchIndexMessage(updated);
+      setMessages((prev) => prev.map((m) => (m.id === assistantMessageId ? updated : m)));
+    },
+    [isGenerating, messages, upsertSearchIndexMessage]
   );
 
   const handleContinueMessage = useCallback(
@@ -989,6 +1274,8 @@ export default function App() {
             setMessages([]);
           }
           await deleteConversation(id);
+          allMessagesRef.current = allMessagesRef.current.filter((m) => m.conversationId !== id);
+          setSearchRevision((r) => r + 1);
           setConversations((prev) => prev.filter((c) => c.id !== id));
           await refreshStats();
           showToast('Conversation deleted');
@@ -1023,6 +1310,10 @@ export default function App() {
           );
         }
         setMessages([]);
+        allMessagesRef.current = allMessagesRef.current.filter(
+          (m) => m.conversationId !== activeConversationId
+        );
+        setSearchRevision((r) => r + 1);
         await refreshStats();
         showToast('Conversation cleared');
       },
@@ -1095,7 +1386,16 @@ export default function App() {
         const text = await file.text();
         const parsed = JSON.parse(text) as unknown;
         const result = await importConversationsData(parsed);
-        const refreshed = await getAllConversations();
+        const [refreshed, allMsgs] = await Promise.all([
+          getAllConversations(),
+          getAllMessages(),
+        ]);
+        allMessagesRef.current = allMsgs.map((m) => ({
+          id: m.id,
+          conversationId: m.conversationId,
+          content: m.content,
+        }));
+        setSearchRevision((r) => r + 1);
         setConversations(refreshed);
         if (refreshed.length > 0 && !activeConversationIdRef.current) {
           setActiveConversationId(refreshed[0].id);
@@ -1139,6 +1439,8 @@ export default function App() {
         setConversations([]);
         setActiveConversationId(null);
         setMessages([]);
+        allMessagesRef.current = [];
+        setSearchRevision((r) => r + 1);
         await refreshStats();
         showToast('All conversations cleared');
       },
@@ -1164,11 +1466,210 @@ export default function App() {
     });
   }, [activeConversationId, conversations, messages, showToast]);
 
+  // Folder, pin, memory, Canvas, and in-chat Find handlers
+  const handleNewFolder = useCallback(() => {
+    setEditingFolder(null);
+    setFolderModalOpen(true);
+  }, []);
+
+  const handleEditFolder = useCallback((folder: Folder) => {
+    setEditingFolder(folder);
+    setFolderModalOpen(true);
+  }, []);
+
+  const handleSaveFolder = useCallback(
+    async (name: string, systemPrompt: string, existingId?: string) => {
+      const now = Date.now();
+      let nextFolders: Folder[];
+      if (existingId) {
+        nextFolders = folders.map((f) =>
+          f.id === existingId
+            ? {
+                ...f,
+                name,
+                updatedAt: now,
+                ...(systemPrompt ? { systemPrompt } : { systemPrompt: undefined }),
+              }
+            : f
+        );
+      } else {
+        const newFolder: Folder = {
+          id: createId('folder'),
+          name,
+          createdAt: now,
+          updatedAt: now,
+          ...(systemPrompt ? { systemPrompt } : {}),
+        };
+        nextFolders = [...folders, newFolder];
+      }
+      setFolders(nextFolders);
+      await saveFolders(nextFolders);
+      setFolderModalOpen(false);
+      setEditingFolder(null);
+      showToast(existingId ? 'Folder updated' : 'Folder created');
+    },
+    [folders, showToast]
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      const nextFolders = folders.filter((f) => f.id !== folderId);
+      setFolders(nextFolders);
+      await saveFolders(nextFolders);
+      const affected = conversations.filter((c) => c.folderId === folderId);
+      if (affected.length > 0) {
+        const updatedConvs = conversations.map((c) =>
+          c.folderId === folderId ? { ...c, folderId: undefined } : c
+        );
+        setConversations(updatedConvs);
+        for (const c of affected) {
+          await saveConversation({ ...c, folderId: undefined });
+        }
+      }
+      setFolderModalOpen(false);
+      setEditingFolder(null);
+      showToast('Folder deleted (chats kept)');
+    },
+    [conversations, folders, showToast]
+  );
+
+  const handleTogglePin = useCallback(
+    async (conversationId: string) => {
+      const conv = conversations.find((c) => c.id === conversationId);
+      if (!conv) return;
+      const nextPinned = !conv.pinned;
+      const updated: Conversation = {
+        ...conv,
+        pinned: nextPinned ? true : undefined,
+      };
+      await saveConversation(updated);
+      setConversations((prev) => prev.map((c) => (c.id === conversationId ? updated : c)));
+      showToast(nextPinned ? 'Conversation pinned' : 'Conversation unpinned');
+    },
+    [conversations, showToast]
+  );
+
+  const handleMoveToFolder = useCallback(
+    async (conversationId: string, folderId: string | null) => {
+      const conv = conversations.find((c) => c.id === conversationId);
+      if (!conv) return;
+      const updated: Conversation = {
+        ...conv,
+        folderId: folderId ?? undefined,
+      };
+      await saveConversation(updated);
+      setConversations((prev) => prev.map((c) => (c.id === conversationId ? updated : c)));
+      if (folderId) {
+        const folderName = folders.find((f) => f.id === folderId)?.name ?? 'folder';
+        showToast(`Moved to "${folderName}"`);
+      } else {
+        showToast('Removed from folder');
+      }
+    },
+    [conversations, folders, showToast]
+  );
+
+  const handleSaveMemory = useCallback(
+    (text: string) => {
+      const cleaned = text.replace(/\s+/g, ' ').trim().slice(0, 400);
+      if (!cleaned) return;
+      setSettings((prev) => {
+        if (prev.memories.some((m) => m.text.toLowerCase() === cleaned.toLowerCase())) {
+          showToast('Already saved in memory');
+          return prev;
+        }
+        const next: AppSettings = {
+          ...prev,
+          memories: [
+            ...prev.memories,
+            { id: createId('mem'), text: cleaned, createdAt: Date.now() },
+          ].slice(-50),
+        };
+        void saveSettings(next);
+        showToast('Saved to memory');
+        return next;
+      });
+    },
+    [showToast]
+  );
+
+  const handleOpenCanvas = useCallback(
+    (title: string, language: string, code: string, mode: 'edit' | 'preview') => {
+      setCanvasDoc({
+        id: createId('canvas'),
+        title: title || 'snippet.txt',
+        language: language || 'text',
+        content: code,
+        mode,
+      });
+    },
+    []
+  );
+
+  const handleToggleCanvas = useCallback(() => {
+    setCanvasDoc((prev) => {
+      if (prev) return null;
+      const lastAssistant = [...messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && m.content.trim().length > 0);
+      return {
+        id: createId('canvas'),
+        title: lastAssistant ? 'response.md' : 'notes.md',
+        language: 'markdown',
+        content: lastAssistant?.content ?? '',
+        mode: 'edit',
+      };
+    });
+  }, [messages]);
+
+  const handleCanvasSendToChat = useCallback(
+    (prompt: string) => {
+      if (isNarrowViewport) setCanvasDoc(null);
+      void handleSendMessage(prompt);
+    },
+    [handleSendMessage, isNarrowViewport]
+  );
+
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return [];
+    return messages.filter((m) => m.content.toLowerCase().includes(q)).map((m) => m.id);
+  }, [findQuery, messages]);
+
+  useEffect(() => {
+    setFindMatchIndex(0);
+    if (findOpen && findMatches.length > 0) {
+      flashHighlightMessage(findMatches[0]);
+    }
+  }, [findOpen, findQuery, findMatches.length, flashHighlightMessage]);
+
+  const handleToggleFind = useCallback(() => {
+    setFindOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        window.setTimeout(() => findInputRef.current?.focus(), 40);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleFindStep = useCallback(
+    (delta: number) => {
+      if (findMatches.length === 0) return;
+      const nextIdx = (findMatchIndex + delta + findMatches.length) % findMatches.length;
+      setFindMatchIndex(nextIdx);
+      flashHighlightMessage(findMatches[nextIdx]);
+    },
+    [findMatchIndex, findMatches, flashHighlightMessage]
+  );
+
   // Global keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         closeMenu();
+        if (findOpen) setFindOpen(false);
+        if (folderModalOpen) setFolderModalOpen(false);
         if (modelLibraryOpen) setModelLibraryOpen(false);
         if (settingsOpen) setSettingsOpen(false);
         if (confirmState.open) setConfirmState(CLOSED_CONFIRM);
@@ -1180,6 +1681,10 @@ export default function App() {
         e.preventDefault();
         setSidebarCollapsed(false);
         window.setTimeout(() => searchInputRef.current?.focus(), 60);
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFindOpen(true);
+        window.setTimeout(() => findInputRef.current?.focus(), 40);
       } else if (mod && e.key === ',') {
         e.preventDefault();
         setSettingsTab('appearance');
@@ -1192,7 +1697,16 @@ export default function App() {
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [closeMenu, confirmState.open, detailsInfo, handleNewChat, modelLibraryOpen, settingsOpen]);
+  }, [
+    closeMenu,
+    confirmState.open,
+    detailsInfo,
+    findOpen,
+    folderModalOpen,
+    handleNewChat,
+    modelLibraryOpen,
+    settingsOpen,
+  ]);
 
   const activeConversation = conversations.find((c) => c.id === activeConversationId) ?? null;
   const headerTitle = activeConversation?.title ?? 'New Chat';
@@ -1317,8 +1831,11 @@ export default function App() {
 
       <Sidebar
         conversations={conversations}
+        folders={folders}
         activeConversationId={activeConversationId}
         searchQuery={searchQuery}
+        searchMatchingIds={searchResults.matchingIds}
+        searchMatchesByConv={searchResults.matchesByConv}
         onSearchChange={setSearchQuery}
         searchInputRef={searchInputRef}
         storageBytes={stats.bytesUsed}
@@ -1327,6 +1844,10 @@ export default function App() {
         isOnline={isOnline}
         onSelectConversation={handleSelectConversation}
         onNewChat={handleNewChat}
+        onNewFolder={handleNewFolder}
+        onEditFolder={handleEditFolder}
+        onMoveToFolder={handleMoveToFolder}
+        onTogglePin={handleTogglePin}
         onCollapse={handleCollapseSidebar}
         onOpenSettings={handleOpenSettingsAppearance}
         onRenameConversation={handleRenameConversation}
@@ -1353,7 +1874,65 @@ export default function App() {
           onImportConversations={handleTriggerImportConvs}
           onShowDetails={handleShowDetails}
           onClearConversation={handleClearCurrentConversation}
+          onToggleFind={handleToggleFind}
+          onToggleCanvas={handleToggleCanvas}
+          canvasOpen={Boolean(canvasDoc)}
         />
+
+        {findOpen && (
+          <div className="find-bar" role="search" aria-label="Find in current conversation">
+            <SearchIcon />
+            <input
+              ref={findInputRef}
+              type="text"
+              className="find-bar-input"
+              placeholder="Find in this chat..."
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleFindStep(e.shiftKey ? -1 : 1);
+                } else if (e.key === 'Escape') {
+                  setFindOpen(false);
+                }
+              }}
+            />
+            <span className="find-bar-count">
+              {findQuery.trim()
+                ? findMatches.length > 0
+                  ? `${findMatchIndex + 1} / ${findMatches.length}`
+                  : '0 matches'
+                : ''}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Previous match"
+              disabled={findMatches.length === 0}
+              onClick={() => handleFindStep(-1)}
+            >
+              <ChevronLeftIcon />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Next match"
+              disabled={findMatches.length === 0}
+              onClick={() => handleFindStep(1)}
+            >
+              <ChevronRightIcon />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Close find bar"
+              onClick={() => setFindOpen(false)}
+            >
+              <CloseIcon />
+            </button>
+          </div>
+        )}
 
         <div
           ref={scrollContainerRef}
@@ -1371,12 +1950,16 @@ export default function App() {
               syntaxHighlighting={settings.syntaxHighlighting}
               maxNewTokens={settings.generation.maxNewTokens}
               isGenerating={isGenerating}
+              highlightedMessageId={highlightedMessageId}
               onCopyMessage={handleCopyMessage}
               onEditUserMessage={handleEditUserMessageCb}
               onContinue={handleContinueCb}
               onRegenerate={handleRegenerateCb}
               onRetry={handleRegenerateCb}
               onFeedback={handleFeedbackCb}
+              onSwitchVersion={handleSwitchVersion}
+              onOpenCanvas={handleOpenCanvas}
+              onSaveMemory={handleSaveMemory}
               onToast={showToast}
             />
           )}
@@ -1418,7 +2001,26 @@ export default function App() {
         />
       </main>
 
+      <CanvasPanel
+        doc={canvasDoc}
+        onChange={setCanvasDoc}
+        onClose={() => setCanvasDoc(null)}
+        onSendToChat={handleCanvasSendToChat}
+        onToast={showToast}
+      />
+
       <DropdownMenu state={dropdown} onClose={closeMenu} />
+
+      <FolderModal
+        open={folderModalOpen}
+        editingFolder={editingFolder}
+        onClose={() => {
+          setFolderModalOpen(false);
+          setEditingFolder(null);
+        }}
+        onSave={handleSaveFolder}
+        onDelete={handleDeleteFolder}
+      />
 
       <ModelLibraryModal
         open={modelLibraryOpen}

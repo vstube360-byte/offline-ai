@@ -2,7 +2,10 @@ import type {
   AppSettings,
   ChatMessage,
   Conversation,
+  Folder,
   GenerationParams,
+  MemoryItem,
+  MessageVersion,
   ModelConfig,
   ModelFileRecord,
   ModelRecord,
@@ -82,6 +85,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   markdownRendering: true,
   syntaxHighlighting: true,
   autoScroll: true,
+  memoryEnabled: true,
+  memories: [],
   selectedModelId: null,
   selectedRuntime: null,
   generation: { ...DEFAULT_GENERATION_PARAMS },
@@ -100,6 +105,25 @@ let memorySettings: AppSettings = {
   generation: { ...DEFAULT_GENERATION_PARAMS },
 };
 
+function sanitizeMemories(raw: unknown): MemoryItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MemoryItem[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.text !== 'string') continue;
+    const text = item.text.trim().slice(0, 500);
+    if (!text || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push({
+      id: item.id.slice(0, 80),
+      text,
+      createdAt: typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
+    });
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
 function mergeSettings(raw: Partial<AppSettings> | undefined): AppSettings {
   const gen = raw?.generation ?? ({} as Partial<GenerationParams>);
   const migratedSystemPrompt =
@@ -109,6 +133,8 @@ function mergeSettings(raw: Partial<AppSettings> | undefined): AppSettings {
   return {
     ...DEFAULT_SETTINGS,
     ...raw,
+    memoryEnabled: typeof raw?.memoryEnabled === 'boolean' ? raw.memoryEnabled : DEFAULT_SETTINGS.memoryEnabled,
+    memories: sanitizeMemories(raw?.memories),
     generation: validateGenerationParams({
       ...DEFAULT_GENERATION_PARAMS,
       ...gen,
@@ -269,6 +295,34 @@ export async function setMetadata(key: string, value: unknown): Promise<void> {
   } catch {
     // non-fatal metadata write failure
   }
+}
+
+/* Folders / Projects (stored in existing metadata store for seamless zero-migration upgrade) */
+const FOLDERS_META_KEY = 'folders_v1';
+
+export async function loadFolders(): Promise<Folder[]> {
+  const raw = await getMetadata<unknown>(FOLDERS_META_KEY);
+  if (!Array.isArray(raw)) return [];
+  const out: Folder[] = [];
+  for (const f of raw) {
+    if (!isRecord(f) || typeof f.id !== 'string' || typeof f.name !== 'string') continue;
+    const name = f.name.trim().slice(0, 60);
+    if (!name) continue;
+    out.push({
+      id: f.id.slice(0, 80),
+      name,
+      ...(typeof f.systemPrompt === 'string' && f.systemPrompt.trim()
+        ? { systemPrompt: f.systemPrompt.slice(0, 2000) }
+        : {}),
+      createdAt: typeof f.createdAt === 'number' && Number.isFinite(f.createdAt) ? f.createdAt : Date.now(),
+      updatedAt: typeof f.updatedAt === 'number' && Number.isFinite(f.updatedAt) ? f.updatedAt : Date.now(),
+    });
+  }
+  return out;
+}
+
+export async function saveFolders(folders: Folder[]): Promise<void> {
+  await setMetadata(FOLDERS_META_KEY, folders);
 }
 
 /* Settings */
@@ -583,6 +637,8 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
       preview: typeof c.preview === 'string' ? c.preview.slice(0, 200) : '',
       modelId: typeof c.modelId === 'string' ? c.modelId.slice(0, 128) : null,
       runtime: c.runtime === 'webllm' || c.runtime === 'transformers' || c.runtime === 'onnx' ? c.runtime : null,
+      ...(c.pinned === true ? { pinned: true } : {}),
+      ...(typeof c.folderId === 'string' && c.folderId ? { folderId: c.folderId.slice(0, 80) } : {}),
     });
   }
 
@@ -614,7 +670,8 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
           .slice(0, 5)
           .map((a) => {
             const isImg = a.kind === 'image' && typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/');
-            const safeContent = typeof a.content === 'string' ? a.content.slice(0, 64000) : '';
+            const isDoc = a.kind === 'document';
+            const safeContent = typeof a.content === 'string' ? a.content.slice(0, isDoc ? 260_000 : 64_000) : '';
             return {
               id: (a.id as string).slice(0, 128),
               name: (a.name as string).slice(0, 160),
@@ -637,10 +694,30 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
                     ...(typeof a.width === 'number' && Number.isFinite(a.width) ? { width: Math.round(a.width) } : {}),
                     ...(typeof a.height === 'number' && Number.isFinite(a.height) ? { height: Math.round(a.height) } : {}),
                   }
-                : { kind: 'text' as const }),
+                : isDoc
+                  ? {
+                      kind: 'document' as const,
+                      ...(typeof a.pageCount === 'number' && Number.isFinite(a.pageCount) ? { pageCount: Math.round(a.pageCount) } : {}),
+                    }
+                  : { kind: 'text' as const }),
               ...(a.truncated === true ? { truncated: true } : {}),
             };
           })
+      : undefined;
+
+    const versions: MessageVersion[] | undefined = Array.isArray(m.versions)
+      ? m.versions
+          .filter((v): v is Record<string, unknown> => isRecord(v) && typeof v.content === 'string')
+          .slice(0, 20)
+          .map((v) => ({
+            content: (v.content as string).slice(0, 200000),
+            createdAt: typeof v.createdAt === 'number' && Number.isFinite(v.createdAt) ? v.createdAt : Date.now(),
+            status: isSafeStatus(v.status) && v.status !== 'streaming' ? v.status : 'complete',
+            errorMessage: typeof v.errorMessage === 'string' ? v.errorMessage.slice(0, 1000) : undefined,
+            feedback: v.feedback === 'up' || v.feedback === 'down' ? v.feedback : null,
+            modelId: typeof v.modelId === 'string' ? v.modelId.slice(0, 128) : undefined,
+            runtime: v.runtime === 'webllm' || v.runtime === 'transformers' || v.runtime === 'onnx' ? v.runtime : undefined,
+          }))
       : undefined;
 
     validMessages.push({
@@ -655,6 +732,10 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
       modelId: typeof m.modelId === 'string' ? m.modelId.slice(0, 128) : undefined,
       runtime: m.runtime === 'webllm' || m.runtime === 'transformers' || m.runtime === 'onnx' ? m.runtime : undefined,
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(versions && versions.length > 0 ? { versions } : {}),
+      ...(typeof m.activeVersionIndex === 'number' && Number.isFinite(m.activeVersionIndex)
+        ? { activeVersionIndex: Math.max(0, Math.round(m.activeVersionIndex)) }
+        : {}),
     });
   }
 
@@ -710,6 +791,8 @@ export function validateSettingsImport(raw: unknown): AppSettings {
     markdownRendering: bool(source.markdownRendering, DEFAULT_SETTINGS.markdownRendering),
     syntaxHighlighting: bool(source.syntaxHighlighting, DEFAULT_SETTINGS.syntaxHighlighting),
     autoScroll: bool(source.autoScroll, DEFAULT_SETTINGS.autoScroll),
+    memoryEnabled: bool(source.memoryEnabled, DEFAULT_SETTINGS.memoryEnabled),
+    memories: sanitizeMemories(source.memories),
     selectedModelId: typeof source.selectedModelId === 'string' ? source.selectedModelId : null,
     selectedRuntime:
       source.selectedRuntime === 'webllm' ||

@@ -62,6 +62,10 @@ export function normalizeAIError(err: unknown, fallbackCode: AIErrorCode = 'UNKN
 
   if (
     lower.includes('out of memory') ||
+    lower.includes('insufficient memory') ||
+    lower.includes('device was lost') ||
+    lower.includes('device lost') ||
+    lower.includes('gpudevicelost') ||
     lower.includes('oom') ||
     lower.includes('allocation failed') ||
     lower.includes('memory access out of bounds') ||
@@ -70,7 +74,7 @@ export function normalizeAIError(err: unknown, fallbackCode: AIErrorCode = 'UNKN
   ) {
     return new LocalAIError(
       'OUT_OF_MEMORY',
-      'Not enough available memory to load or run this model. Try unloading it and selecting a smaller model (such as SmolLM2 360M or 135M).',
+      'Your GPU ran out of memory or reset while loading/running this model. Close other tabs or switch to a smaller model (such as Qwen2.5 0.5B or SmolLM2 360M).',
       { recoverable: true, details: rawMsg, cause: err }
     );
   }

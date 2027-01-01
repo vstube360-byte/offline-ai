@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildContextWindow,
+  composeSystemPrompt,
   estimateConversationTokens,
   estimateTokens,
 } from '../src/lib/ai/contextManager.ts';
@@ -50,6 +51,11 @@ import {
 } from '../src/lib/storage.ts';
 import { deriveConversationTitle } from '../src/lib/title.ts';
 import { getCodeFileMeta } from '../src/lib/codeDownload.ts';
+import {
+  chunkDocument,
+  retrieveRelevantPassages,
+  runFullTextSearch,
+} from '../src/lib/rag.ts';
 import type { ChatMessage, HardwareCapabilities, ModelConfig } from '../src/types.ts';
 
 function makeCaps(overrides: Partial<HardwareCapabilities> = {}): HardwareCapabilities {
@@ -371,6 +377,13 @@ test('contextManager preserves system prompt and newest messages while reporting
 test('errorHandler classifies browser AI errors honestly', () => {
   assert.equal(normalizeAIError(new Error('QuotaExceededError: storage full')).code, 'QUOTA_EXCEEDED');
   assert.equal(normalizeAIError(new Error('RuntimeError: memory access out of bounds')).code, 'OUT_OF_MEMORY');
+  const deviceLost = normalizeAIError(
+    new Error(
+      'Device was lost. This can happen due to insufficient memory or other GPU constraints. Detailed error: [object GPUDeviceLostInfo].'
+    )
+  );
+  assert.equal(deviceLost.code, 'OUT_OF_MEMORY');
+  assert.ok(!deviceLost.message.toLowerCase().includes('q4f32'));
   assert.equal(normalizeAIError(new Error('WebGPU shader-f16 unsupported')).code, 'WEBGPU_INIT_FAILED');
   assert.equal(normalizeAIError(new Error('WebAssembly compile failed')).code, 'WASM_INIT_FAILED');
   assert.equal(normalizeAIError(new Error('Request aborted by user')).code, 'ABORTED');
@@ -537,3 +550,144 @@ test('image attachments validate formats, stay out of text fences, and flow into
   assert.equal(imported.messages[0].attachments?.[0].kind, 'image');
   assert.equal(imported.messages[0].attachments?.[0].dataUrl, imgAtt.dataUrl);
 });
+
+test('local RAG chunks long docs and retrieves relevant late passages via BM25', () => {
+  const filler = 'Quarterly logistics summary covers shipping lanes, pallet counts, and warehouse scheduling. '.repeat(25);
+  const needle = 'SPECIAL_SECRET_PROTOCOL: Calibrate the lunar spectrometer to 742 nanometers before Tuesday launch.';
+  const longDoc = `${filler}\n\n${filler}\n\n${filler}\n\n${needle}\n\n${filler}`;
+
+  const chunks = chunkDocument(longDoc, 1100, 160);
+  assert.ok(chunks.length >= 4);
+
+  const rag = retrieveRelevantPassages(longDoc, 'What wavelength for lunar spectrometer calibration?', 2400);
+  assert.equal(rag.usedRag, true);
+  assert.ok(rag.totalChunks >= 4);
+  assert.ok(rag.excerpt.includes('742 nanometers'));
+  assert.ok(rag.excerpt.length < longDoc.length);
+
+  const formatted = formatMessageWithAttachments(
+    'Find the wavelength.',
+    [
+      {
+        id: 'doc_1',
+        name: 'manual.pdf',
+        sizeBytes: longDoc.length,
+        mimeType: 'application/pdf',
+        kind: 'document',
+        pageCount: 12,
+        content: longDoc,
+        estimatedTokens: Math.ceil(longDoc.length / 4),
+      },
+    ],
+    {
+      doc_1: {
+        excerpt: rag.excerpt,
+        totalChunks: rag.totalChunks,
+        selectedChunks: rag.selectedChunks,
+      },
+    }
+  );
+  assert.ok(formatted.includes('manual.pdf'));
+  assert.ok(formatted.includes('742 nanometers'));
+  assert.ok(formatted.includes('relevant excerpts'));
+});
+
+test('runFullTextSearch matches message bodies and returns highlighted snippets', () => {
+  const results = runFullTextSearch(
+    'spectrometer',
+    [
+      { id: 'c1', title: 'General Chat', preview: 'Hi there' },
+      { id: 'c2', title: 'Lab Notes', preview: 'Quick memo' },
+    ],
+    [
+      { id: 'm1', conversationId: 'c1', content: 'Let us talk about weather today.' },
+      { id: 'm2', conversationId: 'c2', content: 'Remember to calibrate the spectrometer at dawn.' },
+    ]
+  );
+
+  assert.deepEqual(results.matchingConversationIds, ['c2']);
+  assert.equal(results.matchesByConversation.c2?.messageId, 'm2');
+  assert.ok(results.matchesByConversation.c2?.snippet.toLowerCase().includes('spectrometer'));
+});
+
+test('composeSystemPrompt merges base prompt, folder instructions, and persistent memory', () => {
+  const combined = composeSystemPrompt({
+    basePrompt: 'You are OAi.',
+    folderPrompt: 'Respond with concise bullet notes.',
+    memories: ['User uses an iPad 10th Gen', '  Prefers TypeScript  ', ''],
+  });
+  assert.ok(combined.includes('You are OAi.'));
+  assert.ok(combined.includes('PROJECT INSTRUCTIONS:\nRespond with concise bullet notes.'));
+  assert.ok(combined.includes('- User uses an iPad 10th Gen'));
+  assert.ok(combined.includes('- Prefers TypeScript'));
+});
+
+test('import validation preserves folders, pins, document metadata, versions, and memories', () => {
+  const convImport = validateConversationImport({
+    conversation: {
+      id: 'c_proj',
+      title: 'Thesis',
+      createdAt: 1,
+      updatedAt: 2,
+      preview: 'Draft',
+      pinned: true,
+      folderId: 'folder_research',
+    },
+    messages: [
+      {
+        id: 'm_doc',
+        conversationId: 'c_proj',
+        role: 'user',
+        content: 'Summarize',
+        createdAt: 1,
+        status: 'complete',
+        attachments: [
+          {
+            id: 'a_pdf',
+            name: 'paper.pdf',
+            sizeBytes: 5000,
+            mimeType: 'application/pdf',
+            kind: 'document',
+            pageCount: 18,
+            content: 'Sample PDF body',
+            estimatedTokens: 4,
+          },
+        ],
+      },
+      {
+        id: 'm_ver',
+        conversationId: 'c_proj',
+        role: 'assistant',
+        content: 'Version 2',
+        createdAt: 2,
+        status: 'complete',
+        activeVersionIndex: 1,
+        versions: [
+          { content: 'Version 1', createdAt: 1 },
+          { content: 'Version 2', createdAt: 2 },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(convImport.conversations[0].pinned, true);
+  assert.equal(convImport.conversations[0].folderId, 'folder_research');
+  assert.equal(convImport.messages[0].attachments?.[0].kind, 'document');
+  assert.equal(convImport.messages[0].attachments?.[0].pageCount, 18);
+  assert.equal(convImport.messages[1].versions?.length, 2);
+  assert.equal(convImport.messages[1].activeVersionIndex, 1);
+
+  const settingsImport = validateSettingsImport({
+    settings: {
+      memoryEnabled: false,
+      memories: [
+        { id: 'mem1', text: 'Prefers concise answers', createdAt: 100 },
+        { id: 'bad', text: '   ', createdAt: 100 },
+      ],
+    },
+  });
+  assert.equal(settingsImport.memoryEnabled, false);
+  assert.equal(settingsImport.memories.length, 1);
+  assert.equal(settingsImport.memories[0].text, 'Prefers concise answers');
+});
+

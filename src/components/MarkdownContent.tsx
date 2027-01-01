@@ -2,16 +2,24 @@ import { memo, useState, type ReactNode } from 'react';
 import { getCodeFileMeta } from '../lib/codeDownload.ts';
 import { downloadFile } from '../lib/storage.ts';
 import { tokenizeCode } from '../lib/syntax.ts';
-import { CheckIcon, CopyIcon, MenuIcon } from './Icons.tsx';
+import { isPreviewableLanguage } from './CanvasPanel.tsx';
+import { CheckIcon, CopyIcon, EyeIcon, LayoutPanelIcon, MenuIcon } from './Icons.tsx';
 
 interface CodeBlockProps {
   language: string;
   code: string;
   syntaxHighlighting: boolean;
   onToast: (message: string) => void;
+  onOpenCanvas?: (title: string, language: string, code: string, mode: 'edit' | 'preview') => void;
 }
 
-const CodeBlock = memo(function CodeBlock({ language, code, syntaxHighlighting, onToast }: CodeBlockProps) {
+const CodeBlock = memo(function CodeBlock({
+  language,
+  code,
+  syntaxHighlighting,
+  onToast,
+  onOpenCanvas,
+}: CodeBlockProps) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -26,6 +34,7 @@ const CodeBlock = memo(function CodeBlock({ language, code, syntaxHighlighting, 
 
   const displayLang = language || 'text';
   const fileMeta = getCodeFileMeta(language, code);
+  const canPreview = isPreviewableLanguage(displayLang);
 
   const handleDownload = () => {
     try {
@@ -42,7 +51,29 @@ const CodeBlock = memo(function CodeBlock({ language, code, syntaxHighlighting, 
     <div className="code-block">
       <div className="code-block-header">
         <span className="code-block-lang">{displayLang}</span>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+          {onOpenCanvas && canPreview && (
+            <button
+              type="button"
+              className="code-copy-btn"
+              title="Live preview in side panel"
+              onClick={() => onOpenCanvas(fileMeta.filename, displayLang, code, 'preview')}
+            >
+              <EyeIcon />
+              <span>Preview</span>
+            </button>
+          )}
+          {onOpenCanvas && (
+            <button
+              type="button"
+              className="code-copy-btn"
+              title="Open in Canvas editor"
+              onClick={() => onOpenCanvas(fileMeta.filename, displayLang, code, 'edit')}
+            >
+              <LayoutPanelIcon />
+              <span>Canvas</span>
+            </button>
+          )}
           <button
             type="button"
             className="code-copy-btn"
@@ -138,6 +169,7 @@ interface MarkdownContentProps {
   markdownEnabled: boolean;
   syntaxHighlighting: boolean;
   onToast: (message: string) => void;
+  onOpenCanvas?: (title: string, language: string, code: string, mode: 'edit' | 'preview') => void;
 }
 
 export const MarkdownContent = memo(function MarkdownContent({
@@ -145,6 +177,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   markdownEnabled,
   syntaxHighlighting,
   onToast,
+  onOpenCanvas,
 }: MarkdownContentProps) {
   if (!markdownEnabled) {
     return <p style={{ whiteSpace: 'pre-wrap' }}>{content}</p>;
@@ -152,7 +185,7 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   const segments = splitThinkingBlocks(content);
   if (segments.length === 1 && segments[0].type === 'text') {
-    return <>{renderMarkdownBlocks(segments[0].content, syntaxHighlighting, onToast)}</>;
+    return <>{renderMarkdownBlocks(segments[0].content, syntaxHighlighting, onToast, onOpenCanvas)}</>;
   }
 
   return (
@@ -173,7 +206,7 @@ export const MarkdownContent = memo(function MarkdownContent({
         }
         return (
           <div key={`txt-${idx}`}>
-            {renderMarkdownBlocks(seg.content, syntaxHighlighting, onToast, `s${idx}-`)}
+            {renderMarkdownBlocks(seg.content, syntaxHighlighting, onToast, onOpenCanvas, `s${idx}-`)}
           </div>
         );
       })}
@@ -218,6 +251,7 @@ function renderMarkdownBlocks(
   content: string,
   syntaxHighlighting: boolean,
   onToast: (message: string) => void,
+  onOpenCanvas?: (title: string, language: string, code: string, mode: 'edit' | 'preview') => void,
   keyPrefix = ''
 ): ReactNode[] {
   const lines = content.split(/\r?\n/);
@@ -248,6 +282,7 @@ function renderMarkdownBlocks(
           code={codeLines.join('\n')}
           syntaxHighlighting={syntaxHighlighting}
           onToast={onToast}
+          onOpenCanvas={onOpenCanvas}
         />
       );
       continue;

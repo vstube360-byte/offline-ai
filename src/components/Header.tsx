@@ -3,7 +3,9 @@ import type { ActiveModelStatus, DropdownMenuItem } from '../types.ts';
 import {
   ChevronDownIcon,
   ComposeIcon,
+  LayoutPanelIcon,
   MoreDotsIcon,
+  SearchIcon,
   SidebarToggleIcon,
 } from './Icons.tsx';
 
@@ -25,6 +27,9 @@ interface HeaderProps {
   onImportConversations: () => void;
   onShowDetails: () => void;
   onClearConversation: () => void;
+  onToggleFind?: () => void;
+  onToggleCanvas?: () => void;
+  canvasOpen?: boolean;
 }
 
 export const Header = memo(function Header({
@@ -45,6 +50,9 @@ export const Header = memo(function Header({
   onImportConversations,
   onShowDetails,
   onClearConversation,
+  onToggleFind,
+  onToggleCanvas,
+  canvasOpen = false,
 }: HeaderProps) {
   const isLoaded = activeStatus.state === 'loaded' && activeModelName;
   const isLoading = activeStatus.state === 'loading' || activeStatus.state === 'downloading';
@@ -142,6 +150,31 @@ export const Header = memo(function Header({
       </div>
 
       <div className="chat-header-right">
+        {onToggleFind && (
+          <button
+            id="headerFindBtn"
+            type="button"
+            className="icon-btn"
+            aria-label="Find in chat"
+            title="Find in chat (Cmd/Ctrl+Shift+F)"
+            onClick={onToggleFind}
+          >
+            <SearchIcon />
+          </button>
+        )}
+        {onToggleCanvas && (
+          <button
+            id="headerCanvasBtn"
+            type="button"
+            className={`icon-btn${canvasOpen ? ' active-toolbar-btn' : ''}`}
+            aria-label="Toggle Canvas panel"
+            aria-pressed={canvasOpen}
+            title="Canvas / Live Preview"
+            onClick={onToggleCanvas}
+          >
+            <LayoutPanelIcon />
+          </button>
+        )}
         <button
           id="headerNewChatBtn"
           type="button"
@@ -164,6 +197,12 @@ export const Header = memo(function Header({
             onOpenMenu(
               e.currentTarget,
               [
+                ...(onToggleFind
+                  ? [{ label: 'Find in chat', icon: 'search' as const, onClick: onToggleFind }]
+                  : []),
+                ...(onToggleCanvas
+                  ? [{ label: 'Open Canvas editor', icon: 'layout' as const, onClick: onToggleCanvas }]
+                  : []),
                 { label: 'Export as Markdown', icon: 'download', onClick: onExportMarkdown },
                 { label: 'Export as JSON', icon: 'download', onClick: onExportJson },
                 { label: 'Import conversations', icon: 'upload', onClick: onImportConversations },

@@ -581,11 +581,19 @@ class ModelManager {
         'No local AI model is loaded. Open the model selector in the header to download and load a model.'
       );
     }
-    return this.activeAdapter.generate(messages, {
-      params,
-      signal: options.signal,
-      onToken: options.onToken,
-    });
+    try {
+      return await this.activeAdapter.generate(messages, {
+        params,
+        signal: options.signal,
+        onToken: options.onToken,
+      });
+    } catch (err) {
+      const normalized = normalizeAIError(err, 'GENERATION_FAILED');
+      if (normalized.code === 'OUT_OF_MEMORY') {
+        await this.unloadActiveModel().catch(() => undefined);
+      }
+      throw normalized;
+    }
   }
 
   stop(): void {

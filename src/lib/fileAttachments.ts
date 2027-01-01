@@ -1,11 +1,13 @@
 import type { ChatAttachment } from '../types.ts';
 
 export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MB per text file (safe for 4 GB iPads)
+export const MAX_DOCUMENT_BYTES = 25 * 1024 * 1024; // 25 MB max PDF/DOCX input (extracted text capped at 250k chars)
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB raw image input (resized locally before saving)
 export const MAX_IMAGE_DIMENSION = 1024; // Keep vision tokens & IndexedDB footprint lean
 export const IMAGE_ESTIMATED_TOKENS = 768;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
-export const MAX_ATTACHMENT_CHARS = 32_000; // ~8k tokens cap stored per text attachment
+export const MAX_ATTACHMENT_CHARS = 32_000; // ~8k tokens cap stored per plain text attachment
+export const RAG_THRESHOLD_CHARS = 10_000; // Docs longer than this use local BM25 RAG retrieval
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'rst', 'tex',
@@ -48,12 +50,14 @@ export const ATTACH_ACCEPT = [
   'image/jpeg',
   'image/webp',
   'image/gif',
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'text/*',
   'application/json',
   'application/xml',
   'application/javascript',
   'application/x-yaml',
-  '.png,.jpg,.jpeg,.webp,.gif',
+  '.png,.jpg,.jpeg,.webp,.gif,.pdf,.docx',
   '.txt,.md,.markdown,.csv,.tsv,.log,.rst,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.env,.cfg,.conf,.svg',
   '.html,.htm,.css,.scss,.sass,.less,.js,.jsx,.mjs,.cjs,.ts,.tsx,.py,.rb,.php,.java,.c,.h,.cpp,.cc,.hpp,.cs,.go,.rs,.swift,.kt,.kts,.sql,.sh,.bash,.zsh,.ps1,.bat,.r,.lua,.dart,.vue,.svelte,.graphql,.proto',
 ].join(',');
@@ -262,7 +266,7 @@ async function readImageAttachment(file: File): Promise<ChatAttachment> {
 }
 
 /**
- * Reads a text/code/data file or image strictly in the browser (100% offline).
+ * Reads a text/code/data file, PDF, Word (.docx), or image strictly in the browser (100% offline).
  * Rejects unsupported binary formats and oversized files honestly.
  */
 export async function readFileAttachment(file: File): Promise<ChatAttachment> {
@@ -270,9 +274,52 @@ export async function readFileAttachment(file: File): Promise<ChatAttachment> {
     return readImageAttachment(file);
   }
 
+  const lowerName = file.name.trim().toLowerCase();
+  const isPdf = file.type === 'application/pdf' || lowerName.endsWith('.pdf');
+  const isDocx =
+    file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    lowerName.endsWith('.docx');
+
+  if (isPdf || isDocx) {
+    if (file.size === 0) {
+      throw new Error(`"${file.name}" is empty.`);
+    }
+    if (file.size > MAX_DOCUMENT_BYTES) {
+      throw new Error(
+        `"${file.name}" (${formatBytesCompact(file.size)}) exceeds the ${formatBytesCompact(MAX_DOCUMENT_BYTES)} document limit.`
+      );
+    }
+    const { extractTextFromDocx, extractTextFromPdf } = await import('./documentParsers.ts');
+    if (isPdf) {
+      const parsed = await extractTextFromPdf(file);
+      return {
+        id: createAttachmentId(),
+        name: file.name.slice(0, 160),
+        sizeBytes: file.size,
+        mimeType: 'application/pdf',
+        content: parsed.text,
+        estimatedTokens: Math.min(2000, estimateAttachmentTokens(parsed.text)),
+        kind: 'document',
+        pageCount: parsed.pageCount,
+        ...(parsed.truncated ? { truncated: true } : {}),
+      };
+    }
+    const parsed = await extractTextFromDocx(file);
+    return {
+      id: createAttachmentId(),
+      name: file.name.slice(0, 160),
+      sizeBytes: file.size,
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      content: parsed.text,
+      estimatedTokens: Math.min(2000, estimateAttachmentTokens(parsed.text)),
+      kind: 'document',
+      ...(parsed.truncated ? { truncated: true } : {}),
+    };
+  }
+
   if (!isLikelyTextFile(file)) {
     throw new Error(
-      `"${file.name}" is not a supported text, code, or image file. Supported: images (.png, .jpg, .webp, .gif), .txt, .md, .json, .csv, .log, and source code files.`
+      `"${file.name}" is not a supported text, code, document, or image file. Supported: .pdf, .docx, images (.png, .jpg, .webp, .gif), .txt, .md, .json, .csv, .log, and source code files.`
     );
   }
 
@@ -322,7 +369,8 @@ export async function readFileAttachment(file: File): Promise<ChatAttachment> {
  */
 export function formatMessageWithAttachments(
   content: string,
-  attachments?: ChatAttachment[]
+  attachments?: ChatAttachment[],
+  ragOverrides?: Record<string, { excerpt: string; totalChunks: number; selectedChunks: number }>
 ): string {
   const textAttachments = (attachments ?? []).filter(
     (att) => att.kind !== 'image' && att.content.trim().length > 0
@@ -332,12 +380,18 @@ export function formatMessageWithAttachments(
   }
 
   const blocks = textAttachments.map((att) => {
-    const lang = getFenceLanguage(att.name);
-    const header = `[Attached file: ${att.name} (${formatBytesCompact(att.sizeBytes)}${att.truncated ? ', truncated' : ''})]`;
+    const rag = ragOverrides?.[att.id];
+    const body = rag ? rag.excerpt : att.content;
+    const lang = att.kind === 'document' ? '' : getFenceLanguage(att.name);
+    const metaParts = [formatBytesCompact(att.sizeBytes)];
+    if (att.pageCount) metaParts.push(`${att.pageCount}p`);
+    if (rag) metaParts.push(`${rag.selectedChunks}/${rag.totalChunks} relevant excerpts`);
+    else if (att.truncated) metaParts.push('truncated');
+    const header = `[Attached ${att.kind === 'document' ? 'document' : 'file'}: ${att.name} (${metaParts.join(', ')})]`;
     // Choose a fence longer than any backtick run inside the file content
-    const longestBackticks = Math.max(2, ...(att.content.match(/`+/g)?.map((m) => m.length) ?? [0]));
+    const longestBackticks = Math.max(2, ...(body.match(/`+/g)?.map((m) => m.length) ?? [0]));
     const fence = '`'.repeat(Math.min(6, longestBackticks + 1));
-    return `${header}\n${fence}${lang}\n${att.content}\n${fence}`;
+    return `${header}\n${fence}${lang}\n${body}\n${fence}`;
   });
 
   const trimmed = content.trim();

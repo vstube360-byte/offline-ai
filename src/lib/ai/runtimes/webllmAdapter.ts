@@ -557,7 +557,16 @@ export class WebLLMAdapter implements InferenceAdapter {
           },
         };
       }
-      throw normalizeAIError(err, 'GENERATION_FAILED');
+      const normalized = normalizeAIError(err, 'GENERATION_FAILED');
+      if (normalized.code === 'OUT_OF_MEMORY') {
+        await this.unload().catch(() => undefined);
+        this.status = {
+          ...this.status,
+          state: 'failed',
+          errorMessage: normalized.message,
+        };
+      }
+      throw normalized;
     } finally {
       signal?.removeEventListener('abort', onAbort);
     }

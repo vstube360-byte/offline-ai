@@ -1,7 +1,36 @@
-import { memo, useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { memo, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react';
 import type { ActiveModelStatus, ChatAttachment, DropdownMenuItem } from '../types.ts';
 import { ATTACH_ACCEPT, formatBytesCompact } from '../lib/fileAttachments.ts';
-import { ArrowUpIcon, CloseIcon, PaperclipIcon, PlusIcon, StopSquareIcon } from './Icons.tsx';
+import { ArrowUpIcon, CloseIcon, MicIcon, PaperclipIcon, PlusIcon, StopSquareIcon } from './Icons.tsx';
+
+interface SpeechRecognitionResultLike {
+  readonly length: number;
+  [index: number]: { transcript: string };
+}
+
+interface SpeechRecognitionEventLike {
+  results: { readonly length: number; [index: number]: SpeechRecognitionResultLike };
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+function getSpeechRecognitionCtor(): (new () => SpeechRecognitionLike) | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: new () => SpeechRecognitionLike;
+    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
 
 interface ComposerProps {
   value: string;
@@ -48,7 +77,22 @@ export const Composer = memo(function Composer({
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const voiceSupported = Boolean(getSpeechRecognitionCtor());
+  const latestValueRef = useRef(value);
+  latestValueRef.current = value;
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -98,6 +142,73 @@ export const Composer = memo(function Composer({
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
       onAddFiles(e.dataTransfer.files);
       textareaRef.current?.focus();
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items || items.length === 0) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) {
+          // Give pasted screenshots a readable filename
+          if (!f.name || f.name === 'image.png') {
+            const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+            const named = new File([f], `pasted-${Date.now()}.${ext}`, { type: f.type || 'image/png' });
+            files.push(named);
+          } else {
+            files.push(f);
+          }
+        }
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      onAddFiles(files);
+    }
+  };
+
+  const toggleVoiceInput = () => {
+    if (isListening) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsListening(false);
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+
+    const baseText = latestValueRef.current;
+    const rec = new Ctor();
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = typeof navigator !== 'undefined' ? navigator.language || 'en-US' : 'en-US';
+    rec.onresult = (event) => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += event.results[i][0]?.transcript ?? '';
+      }
+      const sep = baseText && !baseText.endsWith(' ') && transcript ? ' ' : '';
+      onChange(`${baseText}${sep}${transcript.trim()}`);
+    };
+    rec.onerror = () => setIsListening(false);
+    rec.onend = () => {
+      setIsListening(false);
+      recognitionRef.current = null;
+    };
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+      setIsListening(true);
+    } catch {
+      setIsListening(false);
     }
   };
 
@@ -201,18 +312,21 @@ export const Composer = memo(function Composer({
             className="composer-textarea"
             rows={1}
             placeholder={
-              isDragging
-                ? 'Drop images, text, or code files to attach...'
-                : attachments.length > 0
-                  ? hasStagedImage
-                    ? 'Ask about the attached image or file...'
-                    : 'Ask about the attached file(s)...'
-                  : 'Message OAi...'
+              isListening
+                ? 'Listening… speak now'
+                : isDragging
+                  ? 'Drop PDFs, Word docs, images, text, or code files...'
+                  : attachments.length > 0
+                    ? hasStagedImage
+                      ? 'Ask about the attached image or file...'
+                      : 'Ask about the attached file(s)...'
+                    : 'Message OAi... (paste images with Ctrl/Cmd+V)'
             }
             aria-label="Message OAi"
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
           />
 
           <div className="composer-toolbar">
@@ -221,8 +335,8 @@ export const Composer = memo(function Composer({
                 id="composerAttachBtn"
                 type="button"
                 className="icon-btn"
-                aria-label="Attach image, text, or code file"
-                title="Attach images (.png, .jpg, .webp, .gif), text, markdown, JSON, CSV, or code files (processed locally)"
+                aria-label="Attach document, image, or file"
+                title="Attach .pdf, .docx, images (.png, .jpg, .webp, .gif), text, or code files (processed locally)"
                 onClick={openFilePicker}
               >
                 <PaperclipIcon />
@@ -278,6 +392,19 @@ export const Composer = memo(function Composer({
             </div>
 
             <div className="composer-toolbar-right">
+              {voiceSupported && !isGenerating && (
+                <button
+                  id="composerVoiceBtn"
+                  type="button"
+                  className={`icon-btn${isListening ? ' voice-listening' : ''}`}
+                  aria-label={isListening ? 'Stop voice dictation' : 'Voice dictation'}
+                  aria-pressed={isListening}
+                  title={isListening ? 'Stop listening' : 'Speak prompt (voice dictation)'}
+                  onClick={toggleVoiceInput}
+                >
+                  <MicIcon />
+                </button>
+              )}
               {isGenerating ? (
                 <button
                   id="composerStopBtn"

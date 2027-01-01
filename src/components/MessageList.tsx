@@ -3,14 +3,20 @@ import type { ChatMessage, MessageFeedback } from '../types.ts';
 import { formatBytesCompact } from '../lib/fileAttachments.ts';
 import { formatTimestamp } from '../lib/storage.ts';
 import {
+  BookmarkIcon,
   BrandLogoIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   ComposeIcon,
   CopyIcon,
+  LayoutPanelIcon,
   PaperclipIcon,
   RefreshIcon,
+  StopSquareIcon,
   ThumbDownIcon,
   ThumbUpIcon,
+  VolumeIcon,
 } from './Icons.tsx';
 import { MarkdownContent } from './MarkdownContent.tsx';
 
@@ -21,12 +27,16 @@ interface MessageListProps {
   syntaxHighlighting: boolean;
   maxNewTokens: number;
   isGenerating: boolean;
+  highlightedMessageId?: string | null;
   onCopyMessage: (content: string) => Promise<boolean>;
   onEditUserMessage: (userMessageId: string, newContent: string) => void;
   onContinue: (assistantMessageId: string) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onRetry: (assistantMessageId: string) => void;
   onFeedback: (assistantMessageId: string, feedback: MessageFeedback) => void;
+  onSwitchVersion?: (assistantMessageId: string, nextIndex: number) => void;
+  onOpenCanvas?: (title: string, language: string, code: string, mode: 'edit' | 'preview') => void;
+  onSaveMemory?: (text: string) => void;
   onToast: (message: string) => void;
 }
 
@@ -37,12 +47,18 @@ interface MessageRowProps {
   syntaxHighlighting: boolean;
   maxNewTokens: number;
   isGenerating: boolean;
+  isHighlighted?: boolean;
+  isSpeaking?: boolean;
+  onToggleSpeak?: (messageId: string, content: string) => void;
   onCopyMessage: (content: string) => Promise<boolean>;
   onEditUserMessage: (userMessageId: string, newContent: string) => void;
   onContinue: (assistantMessageId: string) => void;
   onRegenerate: (assistantMessageId: string) => void;
   onRetry: (assistantMessageId: string) => void;
   onFeedback: (assistantMessageId: string, feedback: MessageFeedback) => void;
+  onSwitchVersion?: (assistantMessageId: string, nextIndex: number) => void;
+  onOpenCanvas?: (title: string, language: string, code: string, mode: 'edit' | 'preview') => void;
+  onSaveMemory?: (text: string) => void;
   onToast: (message: string) => void;
 }
 
@@ -53,12 +69,18 @@ const MessageRow = memo(function MessageRow({
   syntaxHighlighting,
   maxNewTokens,
   isGenerating,
+  isHighlighted = false,
+  isSpeaking = false,
+  onToggleSpeak,
   onCopyMessage,
   onEditUserMessage,
   onContinue,
   onRegenerate,
   onRetry,
   onFeedback,
+  onSwitchVersion,
+  onOpenCanvas,
+  onSaveMemory,
   onToast,
 }: MessageRowProps) {
   const [copied, setCopied] = useState(false);
@@ -90,7 +112,10 @@ const MessageRow = memo(function MessageRow({
   if (msg.role === 'user') {
     const expandedAtt = msg.attachments?.find((a) => a.id === expandedAttachmentId) ?? null;
     return (
-      <article className="message-row user">
+      <article
+        className={`message-row user${isHighlighted ? ' message-highlighted' : ''}`}
+        data-message-id={msg.id}
+      >
         {isEditing ? (
           <div className="user-bubble" style={{ width: '100%', maxWidth: '82%' }}>
             <textarea
@@ -189,15 +214,28 @@ const MessageRow = memo(function MessageRow({
                 <span className="message-timestamp">{formatTimestamp(msg.createdAt)}</span>
               )}
               {!isGenerating && (
-                <button
-                  type="button"
-                  className="msg-action-btn"
-                  aria-label="Edit message"
-                  title="Edit message"
-                  onClick={startEdit}
-                >
-                  <ComposeIcon />
-                </button>
+                <>
+                  {onSaveMemory && (
+                    <button
+                      type="button"
+                      className="msg-action-btn"
+                      aria-label="Save to memory"
+                      title="Remember this fact"
+                      onClick={() => onSaveMemory(msg.content)}
+                    >
+                      <BookmarkIcon />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="msg-action-btn"
+                    aria-label="Edit message"
+                    title="Edit message"
+                    onClick={startEdit}
+                  >
+                    <ComposeIcon />
+                  </button>
+                </>
               )}
             </div>
           </>
@@ -224,8 +262,17 @@ const MessageRow = memo(function MessageRow({
     (msg.metrics?.finishReason === 'length' ||
       (!msg.metrics?.finishReason && outputTokens > 0 && outputTokens >= maxNewTokens));
 
+  const versionCount = msg.versions?.length ?? 0;
+  const activeVersionIdx =
+    versionCount > 0
+      ? Math.min(versionCount - 1, Math.max(0, msg.activeVersionIndex ?? versionCount - 1))
+      : 0;
+
   return (
-    <article className="message-row assistant">
+    <article
+      className={`message-row assistant${isHighlighted ? ' message-highlighted' : ''}`}
+      data-message-id={msg.id}
+    >
       <div className="assistant-header">
         <span className="assistant-avatar" aria-hidden="true">
           <BrandLogoIcon />
@@ -268,6 +315,7 @@ const MessageRow = memo(function MessageRow({
             markdownEnabled={markdownRendering}
             syntaxHighlighting={syntaxHighlighting}
             onToast={onToast}
+            onOpenCanvas={onOpenCanvas}
           />
           {msg.status === 'stopped' ? (
             <div className="message-status-note">
@@ -303,6 +351,33 @@ const MessageRow = memo(function MessageRow({
 
       {msg.status !== 'streaming' && msg.status !== 'error' && (
         <div className="message-actions">
+          {versionCount > 1 && onSwitchVersion && (
+            <div className="version-switcher" aria-label="Response versions">
+              <button
+                type="button"
+                className="msg-action-btn"
+                style={{ width: 26, height: 26 }}
+                aria-label="Previous version"
+                disabled={activeVersionIdx <= 0 || isGenerating}
+                onClick={() => onSwitchVersion(msg.id, activeVersionIdx - 1)}
+              >
+                <ChevronLeftIcon />
+              </button>
+              <span className="version-counter">
+                {activeVersionIdx + 1} / {versionCount}
+              </span>
+              <button
+                type="button"
+                className="msg-action-btn"
+                style={{ width: 26, height: 26 }}
+                aria-label="Next version"
+                disabled={activeVersionIdx >= versionCount - 1 || isGenerating}
+                onClick={() => onSwitchVersion(msg.id, activeVersionIdx + 1)}
+              >
+                <ChevronRightIcon />
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="msg-action-btn"
@@ -312,6 +387,28 @@ const MessageRow = memo(function MessageRow({
           >
             {copied ? <CheckIcon /> : <CopyIcon />}
           </button>
+          {onToggleSpeak && msg.content.trim().length > 0 && (
+            <button
+              type="button"
+              className={`msg-action-btn${isSpeaking ? ' active-feedback' : ''}`}
+              aria-label={isSpeaking ? 'Stop reading aloud' : 'Read aloud'}
+              title={isSpeaking ? 'Stop speaking' : 'Read aloud'}
+              onClick={() => onToggleSpeak(msg.id, msg.content)}
+            >
+              {isSpeaking ? <StopSquareIcon /> : <VolumeIcon />}
+            </button>
+          )}
+          {onOpenCanvas && msg.content.trim().length > 0 && (
+            <button
+              type="button"
+              className="msg-action-btn"
+              aria-label="Open reply in Canvas editor"
+              title="Edit in Canvas"
+              onClick={() => onOpenCanvas('draft.md', 'markdown', msg.content, 'edit')}
+            >
+              <LayoutPanelIcon />
+            </button>
+          )}
           <button
             type="button"
             className="msg-action-btn"
@@ -355,14 +452,47 @@ export const MessageList = memo(function MessageList({
   syntaxHighlighting,
   maxNewTokens,
   isGenerating,
+  highlightedMessageId,
   onCopyMessage,
   onEditUserMessage,
   onContinue,
   onRegenerate,
   onRetry,
   onFeedback,
+  onSwitchVersion,
+  onOpenCanvas,
+  onSaveMemory,
   onToast,
 }: MessageListProps) {
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+
+  const handleToggleSpeak = useCallback((messageId: string, content: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      onToast('Read-aloud is not supported in this browser.');
+      return;
+    }
+    const synth = window.speechSynthesis;
+    if (speakingId === messageId) {
+      synth.cancel();
+      setSpeakingId(null);
+      return;
+    }
+    synth.cancel();
+    // Strip markdown fences and symbols gently so TTS sounds natural
+    const cleanText = content
+      .replace(/<think>[\s\S]*?<\/think>/g, '')
+      .replace(/```[\s\S]*?```/g, ' code block omitted. ')
+      .replace(/[#*_`>~]/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .trim();
+    if (!cleanText) return;
+    const utterance = new SpeechSynthesisUtterance(cleanText);
+    utterance.onend = () => setSpeakingId(null);
+    utterance.onerror = () => setSpeakingId(null);
+    setSpeakingId(messageId);
+    synth.speak(utterance);
+  }, [onToast, speakingId]);
+
   return (
     <section id="messageList" className="message-list" aria-label="Messages" aria-live="polite">
       {messages.map((msg) => (
@@ -374,12 +504,18 @@ export const MessageList = memo(function MessageList({
           syntaxHighlighting={syntaxHighlighting}
           maxNewTokens={maxNewTokens}
           isGenerating={isGenerating}
+          isHighlighted={highlightedMessageId === msg.id}
+          isSpeaking={speakingId === msg.id}
+          onToggleSpeak={handleToggleSpeak}
           onCopyMessage={onCopyMessage}
           onEditUserMessage={onEditUserMessage}
           onContinue={onContinue}
           onRegenerate={onRegenerate}
           onRetry={onRetry}
           onFeedback={onFeedback}
+          onSwitchVersion={onSwitchVersion}
+          onOpenCanvas={onOpenCanvas}
+          onSaveMemory={onSaveMemory}
           onToast={onToast}
         />
       ))}

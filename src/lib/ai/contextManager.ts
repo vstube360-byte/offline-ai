@@ -45,6 +45,34 @@ export function estimateConversationTokens(
 }
 
 /**
+ * Combines the base system prompt with optional project/folder instructions and persistent user memory.
+ */
+export function composeSystemPrompt({
+  basePrompt,
+  folderPrompt,
+  memories,
+}: {
+  basePrompt?: string;
+  folderPrompt?: string;
+  memories?: string[];
+}): string {
+  const parts: string[] = [];
+  if (basePrompt?.trim()) parts.push(basePrompt.trim());
+  if (folderPrompt?.trim()) {
+    parts.push(`PROJECT INSTRUCTIONS:\n${folderPrompt.trim()}`);
+  }
+  const cleanMemories = (memories ?? []).map((m) => m.trim()).filter(Boolean);
+  if (cleanMemories.length > 0) {
+    parts.push(
+      `USER MEMORY (facts the user asked you to remember across chats):\n${cleanMemories
+        .map((m) => `- ${m}`)
+        .join('\n')}`
+    );
+  }
+  return parts.join('\n\n');
+}
+
+/**
  * Builds the message array for inference while respecting the active context window
  * and preserving the system prompt + most recent turns without silently hiding drops.
  */
@@ -53,11 +81,13 @@ export function buildContextWindow({
   systemPrompt,
   contextLength,
   maxNewTokens,
+  ragOverrides,
 }: {
   history: ChatMessage[];
   systemPrompt?: string;
   contextLength: number;
   maxNewTokens: number;
+  ragOverrides?: Record<string, { excerpt: string; totalChunks: number; selectedChunks: number }>;
 }): ContextBuildResult {
   const safeContext = Math.max(256, contextLength);
   const reserveForOutput = Math.min(Math.max(64, maxNewTokens), Math.floor(safeContext * 0.5));
@@ -74,7 +104,10 @@ export function buildContextWindow({
       const images = m.role === 'user' ? extractImageDataUrls(m.attachments) : [];
       return {
         role: m.role as 'user' | 'assistant',
-        content: m.role === 'user' ? formatMessageWithAttachments(m.content, m.attachments) : m.content,
+        content:
+          m.role === 'user'
+            ? formatMessageWithAttachments(m.content, m.attachments, ragOverrides)
+            : m.content,
         ...(images.length > 0 ? { images } : {}),
       };
     });

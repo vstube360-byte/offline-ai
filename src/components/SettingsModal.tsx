@@ -14,6 +14,7 @@ import type {
 import { formatBytes } from '../lib/storage.ts';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
 import {
+  BookmarkIcon,
   ChatBubbleIcon,
   CloseIcon,
   CpuIcon,
@@ -71,6 +72,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSInstallTip, setShowIOSInstallTip] = useState(false);
+  const [newMemoryText, setNewMemoryText] = useState('');
 
   if (!open) return null;
 
@@ -129,6 +131,14 @@ export function SettingsModal({
             >
               <CpuIcon />
               <span>Generation</span>
+            </button>
+            <button
+              type="button"
+              className={`settings-nav-btn${activeTab === 'memory' ? ' active' : ''}`}
+              onClick={() => onTabChange('memory')}
+            >
+              <BookmarkIcon />
+              <span>Memory</span>
             </button>
             <button
               type="button"
@@ -369,6 +379,105 @@ export function SettingsModal({
               </div>
             )}
 
+            {activeTab === 'memory' && (
+              <div className="settings-section">
+                <h3 className="settings-section-title">Persistent Memory</h3>
+
+                <ToggleRow
+                  label="Use saved memory"
+                  desc="Automatically include these facts in OAi's system prompt across new chats."
+                  checked={settings.memoryEnabled}
+                  onToggle={() => onUpdateSetting('memoryEnabled', !settings.memoryEnabled)}
+                />
+
+                <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                  <span className="setting-label">Add a memory</span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      type="text"
+                      className="search-input"
+                      style={{ flex: 1, padding: '0 10px' }}
+                      placeholder="e.g. I prefer TypeScript and concise answers."
+                      value={newMemoryText}
+                      maxLength={500}
+                      onChange={(e) => setNewMemoryText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newMemoryText.trim()) {
+                          e.preventDefault();
+                          const next = [
+                            {
+                              id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                              text: newMemoryText.trim(),
+                              createdAt: Date.now(),
+                            },
+                            ...settings.memories,
+                          ];
+                          onUpdateSetting('memories', next);
+                          setNewMemoryText('');
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={!newMemoryText.trim()}
+                      onClick={() => {
+                        const next = [
+                          {
+                            id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                            text: newMemoryText.trim(),
+                            createdAt: Date.now(),
+                          },
+                          ...settings.memories,
+                        ];
+                        onUpdateSetting('memories', next);
+                        setNewMemoryText('');
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+
+                {settings.memories.length === 0 ? (
+                  <div className="sidebar-empty-state" style={{ padding: '18px 12px' }}>
+                    No saved memories yet. Everything stays stored locally in this browser.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {settings.memories.map((mem) => (
+                      <div key={mem.id} className="setting-row" style={{ gap: 10 }}>
+                        <span className="setting-desc" style={{ color: 'var(--text-primary)', flex: 1 }}>
+                          {mem.text}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          onClick={() =>
+                            onUpdateSetting(
+                              'memories',
+                              settings.memories.filter((m) => m.id !== mem.id)
+                            )
+                          }
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        onClick={() => onUpdateSetting('memories', [])}
+                      >
+                        Clear All Memory
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {activeTab === 'storage' && (
               <div className="settings-section">
                 <h3 className="settings-section-title">Storage</h3>
@@ -568,6 +677,10 @@ export function SettingsModal({
                     <div className="details-row">
                       <span className="details-row-label">Search conversations</span>
                       <span className="details-row-val">Cmd / Ctrl + K</span>
+                    </div>
+                    <div className="details-row">
+                      <span className="details-row-label">Find in current chat</span>
+                      <span className="details-row-val">Cmd / Ctrl + Shift + F</span>
                     </div>
                     <div className="details-row">
                       <span className="details-row-label">Open settings</span>

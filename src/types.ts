@@ -2,7 +2,7 @@ export type ThemeMode = 'dark' | 'light';
 export type AccentColor = 'indigo' | 'emerald' | 'amber' | 'rose' | 'mono';
 export type FontSizeScale = 'small' | 'medium' | 'large';
 export type MessageDensity = 'compact' | 'comfortable' | 'spacious';
-export type SettingsTab = 'appearance' | 'chat' | 'generation' | 'storage' | 'about';
+export type SettingsTab = 'appearance' | 'chat' | 'generation' | 'memory' | 'storage' | 'about';
 export type MessageRole = 'user' | 'assistant' | 'system';
 export type MessageStatus = 'complete' | 'streaming' | 'stopped' | 'error';
 export type MessageFeedback = 'up' | 'down' | null;
@@ -31,6 +31,20 @@ export interface GenerationParams {
   contextLength: number;
 }
 
+export interface MemoryItem {
+  id: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
+  systemPrompt?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AppSettings {
   theme: ThemeMode;
   accent: AccentColor;
@@ -41,6 +55,8 @@ export interface AppSettings {
   markdownRendering: boolean;
   syntaxHighlighting: boolean;
   autoScroll: boolean;
+  memoryEnabled: boolean;
+  memories: MemoryItem[];
   selectedModelId: string | null;
   selectedRuntime: RuntimeId | null;
   generation: GenerationParams;
@@ -66,10 +82,22 @@ export interface ChatAttachment {
   content: string;
   estimatedTokens: number;
   truncated?: boolean;
-  kind?: 'text' | 'image';
+  kind?: 'text' | 'image' | 'document';
   dataUrl?: string;
   width?: number;
   height?: number;
+  pageCount?: number;
+}
+
+export interface MessageVersion {
+  content: string;
+  createdAt: number;
+  status: MessageStatus;
+  errorMessage?: string;
+  feedback?: MessageFeedback;
+  modelId?: string;
+  runtime?: RuntimeId;
+  metrics?: GenerationMetrics;
 }
 
 export interface ChatMessage {
@@ -86,6 +114,8 @@ export interface ChatMessage {
   metrics?: GenerationMetrics;
   estimatedTokens?: number;
   attachments?: ChatAttachment[];
+  versions?: MessageVersion[];
+  activeVersionIndex?: number;
 }
 
 export interface Conversation {
@@ -96,6 +126,23 @@ export interface Conversation {
   preview: string;
   modelId?: string | null;
   runtime?: RuntimeId | null;
+  pinned?: boolean;
+  folderId?: string | null;
+}
+
+export interface CanvasDocument {
+  id: string;
+  title: string;
+  language: string;
+  content: string;
+  mode: 'edit' | 'preview';
+}
+
+export interface SearchMatchResult {
+  conversationId: string;
+  messageId: string;
+  snippet: string;
+  matchCount: number;
 }
 
 export interface StorageStats {
@@ -126,7 +173,15 @@ export type MenuIconName =
   | 'sliders'
   | 'alert'
   | 'cpu'
-  | 'upload';
+  | 'upload'
+  | 'pin'
+  | 'folder'
+  | 'volume'
+  | 'mic'
+  | 'bookmark'
+  | 'eye'
+  | 'layout'
+  | 'search';
 
 export interface DropdownMenuItem {
   label?: string;
