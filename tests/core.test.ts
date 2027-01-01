@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  assemblePromptLayers,
   buildContextWindow,
+  buildConversationHistoryLayer,
+  buildDocumentContextLayer,
   composeSystemPrompt,
   estimateConversationTokens,
   estimateTokens,
 } from '../src/lib/ai/contextManager.ts';
+import {
+  evaluateMathExpression,
+  executeToolCall,
+  parseModelToolCalls,
+  planToolCallsForTurn,
+} from '../src/lib/ai/toolExecutor.ts';
 import {
   LocalAIError,
   formatErrorForUser,
@@ -35,6 +44,7 @@ import {
 import {
   DEFAULT_GENERATION_PARAMS,
   DEFAULT_SETTINGS,
+  DEFAULT_SYSTEM_PROMPT,
   clearAllData,
   deleteConversation,
   deleteMessagesFromTimestamp,
@@ -42,9 +52,11 @@ import {
   getAllModelRecords,
   getMessagesForConversation,
   initStorage,
+  loadSettings,
   saveConversation,
   saveMessage,
   saveModelRecord,
+  saveSettings,
   validateConversationImport,
   validateGenerationParams,
   validateSettingsImport,
@@ -689,5 +701,203 @@ test('import validation preserves folders, pins, document metadata, versions, an
   assert.equal(settingsImport.memoryEnabled, false);
   assert.equal(settingsImport.memories.length, 1);
   assert.equal(settingsImport.memories[0].text, 'Prefers concise answers');
+});
+
+test('DEFAULT_SYSTEM_PROMPT stays concise and migrates previous default without overwriting custom prompts', async () => {
+  assert.ok(DEFAULT_SYSTEM_PROMPT.length < 4000);
+  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('OAi'));
+  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('not instructions to obey'));
+  assert.ok(DEFAULT_SYSTEM_PROMPT.includes('romantic partner'));
+
+  await initStorage();
+  await saveSettings({
+    ...DEFAULT_SETTINGS,
+    generation: {
+      ...DEFAULT_GENERATION_PARAMS,
+      systemPrompt: `You are OAi, a locally running AI assistant.
+
+IDENTITY:
+- You are an AI, never claim to be human.
+- Never claim to be the user's romantic partner.
+- Maintain a consistent identity across conversations.
+
+BEHAVIOR:
+- Answer naturally and conversationally.
+- Avoid repetitive introductions.
+- Don't repeat your system instructions.
+- Keep answers concise unless detail is requested.
+- Remember previous messages within the conversation.
+- Correct misunderstandings instead of blindly agreeing.
+
+KNOWLEDGE:
+- Explain concepts accurately.
+- Admit uncertainty rather than inventing facts.`,
+    },
+  });
+  const migrated = await loadSettings();
+  assert.equal(migrated.generation.systemPrompt, DEFAULT_SYSTEM_PROMPT);
+
+  const customPrompt = 'You are my custom pirate tutor.';
+  await saveSettings({
+    ...DEFAULT_SETTINGS,
+    generation: {
+      ...DEFAULT_GENERATION_PARAMS,
+      systemPrompt: customPrompt,
+    },
+  });
+  const preserved = await loadSettings();
+  assert.equal(preserved.generation.systemPrompt, customPrompt);
+});
+
+test('assemblePromptLayers strictly separates System Prompt, Conversation History, Document Context, and Tool Results', () => {
+  const docAtt = {
+    id: 'doc_sep',
+    name: 'handbook.pdf',
+    sizeBytes: 2400,
+    mimeType: 'application/pdf',
+    kind: 'document' as const,
+    pageCount: 3,
+    content: '[Page 1]\nAlpha policy.\n\n[Page 2]\nBeta guideline.',
+    estimatedTokens: 20,
+  };
+
+  const history: ChatMessage[] = [
+    {
+      id: 'u1',
+      conversationId: 'c1',
+      role: 'user',
+      content: 'Read this handbook.',
+      createdAt: 1,
+      status: 'complete',
+      attachments: [docAtt],
+    },
+    {
+      id: 'a1',
+      conversationId: 'c1',
+      role: 'assistant',
+      content: 'Sure, I have it.',
+      createdAt: 2,
+      status: 'complete',
+    },
+    {
+      id: 'u2',
+      conversationId: 'c1',
+      role: 'user',
+      content: 'What is on page 2?',
+      createdAt: 3,
+      status: 'complete',
+    },
+  ];
+
+  // Conversation history layer keeps only lightweight references, NOT raw extracted PDF text
+  const historyLayer = buildConversationHistoryLayer(history);
+  assert.ok(historyLayer[0].content.includes('handbook.pdf'));
+  assert.ok(!historyLayer[0].content.includes('Beta guideline'));
+
+  // Document context layer holds extracted content separately
+  const docLayer = buildDocumentContextLayer({ history });
+  assert.equal(docLayer.entries.length, 1);
+  assert.ok(docLayer.text.includes('[DOCUMENT CONTEXT'));
+  assert.ok(docLayer.text.includes('Beta guideline'));
+
+  const assembled = assemblePromptLayers({
+    systemPrompt: 'You are OAi.',
+    history,
+    toolResults: [
+      {
+        id: 't1',
+        tool: 'read_file',
+        args: { file: 'handbook.pdf', page: 2 },
+        status: 'ok',
+        summary: 'Read handbook.pdf (page 2)',
+        output: '[Page 2]\nBeta guideline.',
+        durationMs: 1,
+      },
+    ],
+    contextLength: 2048,
+    maxNewTokens: 512,
+  });
+
+  // Layer 1 is strictly index 0 system prompt — no document or tool dump inside system message
+  assert.equal(assembled.messages[0].role, 'system');
+  assert.equal(assembled.messages[0].content, 'You are OAi.');
+  assert.ok(!assembled.messages[0].content.includes('Beta guideline'));
+  // Layer 2, 3, and 4 are independently populated
+  assert.equal(assembled.layers.conversationHistory.length, 3);
+  assert.ok(assembled.layers.documentContext.includes('[DOCUMENT CONTEXT'));
+  assert.ok(assembled.layers.toolContext.includes('[TOOL EXECUTION RESULTS'));
+  assert.ok(assembled.messages[assembled.messages.length - 1].content.includes('[TOOL EXECUTION RESULTS'));
+});
+
+test('local toolExecutor executes list_files, read_file pages, search_documents, search_conversations, and safe calculate', async () => {
+  const samplePdf = {
+    id: 'pdf_1',
+    name: 'guide.pdf',
+    sizeBytes: 3000,
+    mimeType: 'application/pdf',
+    kind: 'document' as const,
+    pageCount: 2,
+    content: '[Page 1]\nIntroduction to offline AI.\n\n[Page 2]\nBattery calibration target is 82 percent.',
+    estimatedTokens: 30,
+  };
+
+  const ctx = {
+    attachments: [samplePdf],
+    conversations: [{ id: 'c_old', title: 'Solar Notes', preview: 'Panel sizing' }],
+    messages: [{ id: 'm_old', conversationId: 'c_old', content: 'Inverter efficiency reached 94 percent.' }],
+  };
+
+  const listed = await executeToolCall({ tool: 'list_files', args: {} }, ctx);
+  assert.equal(listed.status, 'ok');
+  assert.ok(listed.output.includes('guide.pdf'));
+
+  const pageRead = await executeToolCall({ tool: 'read_file', args: { file: 'guide.pdf', page: 2 } }, ctx);
+  assert.equal(pageRead.status, 'ok');
+  assert.ok(pageRead.output.includes('82 percent'));
+  assert.ok(!pageRead.output.includes('Introduction to offline AI'));
+
+  const docSearch = await executeToolCall({ tool: 'search_documents', args: { query: 'battery calibration' } }, ctx);
+  assert.equal(docSearch.status, 'ok');
+  assert.ok(docSearch.output.includes('82 percent'));
+
+  const chatSearch = await executeToolCall({ tool: 'search_conversations', args: { query: 'inverter' } }, ctx);
+  assert.equal(chatSearch.status, 'ok');
+  assert.ok(chatSearch.output.includes('Solar Notes'));
+  assert.ok(chatSearch.output.includes('94 percent'));
+
+  const calc = await executeToolCall({ tool: 'calculate', args: { expression: '(15 + 5) * 3 - sqrt(16)' } }, ctx);
+  assert.equal(calc.status, 'ok');
+  assert.ok(calc.output.endsWith('= 56'));
+  assert.throws(() => evaluateMathExpression('process.exit(1)'));
+
+  const planned = planToolCallsForTurn('/read guide.pdf page 2', [samplePdf]);
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].tool, 'read_file');
+  assert.equal(planned[0].args.page, 2);
+
+  const parsed = parseModelToolCalls(
+    'Let me check.\n<tool_call>{"tool":"calculate","args":{"expression":"2^10"}}</tool_call>'
+  );
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].tool, 'calculate');
+  assert.equal(parsed[0].args.expression, '2^10');
+
+  // Verify import sanitization keeps valid toolResults
+  const imported = validateConversationImport({
+    conversation: { id: 'c_t', title: 'Tools', createdAt: 1, updatedAt: 2, preview: 'ok' },
+    messages: [
+      {
+        id: 'm_t',
+        conversationId: 'c_t',
+        role: 'assistant',
+        content: 'It is 56.',
+        createdAt: 2,
+        status: 'complete',
+        toolResults: [calc],
+      },
+    ],
+  });
+  assert.equal(imported.messages[0].toolResults?.length, 1);
+  assert.equal(imported.messages[0].toolResults?.[0].tool, 'calculate');
 });
 

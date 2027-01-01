@@ -89,6 +89,36 @@ export interface ChatAttachment {
   pageCount?: number;
 }
 
+export type ToolName =
+  | 'list_files'
+  | 'read_file'
+  | 'search_documents'
+  | 'search_conversations'
+  | 'calculate';
+
+export interface ToolExecutionRecord {
+  id: string;
+  tool: ToolName;
+  args: Record<string, string | number | boolean>;
+  status: 'ok' | 'error';
+  summary: string;
+  output: string;
+  durationMs: number;
+}
+
+export interface DocumentContextEntry {
+  id: string;
+  name: string;
+  kind: 'text' | 'document';
+  pageCount?: number;
+  totalChars: number;
+  includedChars: number;
+  usedRag: boolean;
+  selectedChunks?: number;
+  totalChunks?: number;
+  truncated?: boolean;
+}
+
 export interface MessageVersion {
   content: string;
   createdAt: number;
@@ -98,6 +128,7 @@ export interface MessageVersion {
   modelId?: string;
   runtime?: RuntimeId;
   metrics?: GenerationMetrics;
+  toolResults?: ToolExecutionRecord[];
 }
 
 export interface ChatMessage {
@@ -114,6 +145,7 @@ export interface ChatMessage {
   metrics?: GenerationMetrics;
   estimatedTokens?: number;
   attachments?: ChatAttachment[];
+  toolResults?: ToolExecutionRecord[];
   versions?: MessageVersion[];
   activeVersionIndex?: number;
 }

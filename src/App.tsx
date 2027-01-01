@@ -20,6 +20,7 @@ import type {
   SettingsTab,
   StorageStats,
   ToastItem,
+  ToolExecutionRecord,
 } from './types.ts';
 import {
   clearAllData,
@@ -48,11 +49,16 @@ import {
   validateSettingsImport,
 } from './lib/storage.ts';
 import {
-  buildContextWindow,
+  assemblePromptLayers,
   composeSystemPrompt,
   estimateConversationTokens,
   estimateTokens,
 } from './lib/ai/contextManager.ts';
+import {
+  executeToolCall,
+  parseModelToolCalls,
+  planToolCallsForTurn,
+} from './lib/ai/toolExecutor.ts';
 import { formatErrorForUser, normalizeAIError } from './lib/ai/errorHandler.ts';
 import { modelManager } from './lib/ai/modelManager.ts';
 import {
@@ -665,18 +671,63 @@ export default function App() {
         activeModel?.contextWindow ?? settings.generation.contextLength
       );
 
-      // Local RAG: offload chunking & BM25 passage ranking for large docs to background.worker.ts
+      // Collect attachments across the conversation for Layer 3 (Document context) & Layer 4 (Tool execution)
       const latestUserQuery =
         [...historyForPrompt].reverse().find((m) => m.role === 'user')?.content ?? '';
-      const largeDocs: { id: string; text: string }[] = [];
+      const conversationAttachments: ChatAttachment[] = [];
+      const seenAttIds = new Set<string>();
       for (const m of historyForPrompt) {
         if (m.role !== 'user' || !m.attachments) continue;
         for (const att of m.attachments) {
-          if (att.kind !== 'image' && att.content.length > RAG_THRESHOLD_CHARS) {
-            largeDocs.push({ id: att.id, text: att.content });
+          if (!seenAttIds.has(att.id)) {
+            seenAttIds.add(att.id);
+            conversationAttachments.push(att);
           }
         }
       }
+
+      // Layer 4 — Tool execution: run deterministic local file/search/calc tools when requested
+      const toolContext = {
+        attachments: conversationAttachments,
+        conversations: conversations.map((c) => ({
+          id: c.id,
+          title: c.title,
+          preview: c.preview,
+        })),
+        messages: allMessagesRef.current,
+        searchConversationsFn: (
+          q: string,
+          convs: { id: string; title: string; preview: string }[],
+          msgs: { id: string; conversationId: string; content: string }[]
+        ) => backgroundClient.search(q, convs, msgs),
+        ragSearchFn: (docs: { id: string; text: string }[], q: string, maxChars: number) =>
+          backgroundClient.retrieveRagExcerpts(docs, q, maxChars),
+      };
+
+      const plannedCalls = planToolCallsForTurn(latestUserQuery, conversationAttachments);
+      const executedTools: ToolExecutionRecord[] = [];
+      for (const call of plannedCalls) {
+        executedTools.push(await executeToolCall(call, toolContext));
+        if (controller.signal.aborted) {
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
+          setIsGenerating(false);
+          return;
+        }
+      }
+      if (executedTools.length > 0 && activeConversationIdRef.current === conversation.id) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantMsg.id ? { ...m, toolResults: executedTools } : m
+          )
+        );
+      }
+
+      // Layer 3 — Document context: offload BM25 passage ranking for large docs to background.worker.ts
+      const largeDocs = conversationAttachments
+        .filter((att) => att.kind !== 'image' && att.content.length > RAG_THRESHOLD_CHARS)
+        .map((att) => ({ id: att.id, text: att.content }));
 
       let ragOverrides:
         | Record<string, { excerpt: string; totalChunks: number; selectedChunks: number }>
@@ -702,21 +753,24 @@ export default function App() {
         }
       }
 
+      // Layer 1 — System prompt (identity & behavior only)
       const activeFolder = conversation.folderId
         ? folders.find((f) => f.id === conversation.folderId)
         : undefined;
-      const effectiveSystemPrompt = composeSystemPrompt({
+      const systemPromptLayer = composeSystemPrompt({
         basePrompt: settings.generation.systemPrompt,
         folderPrompt: activeFolder?.systemPrompt,
         memories: settings.memoryEnabled ? settings.memories.map((m) => m.text) : [],
       });
 
-      const context = buildContextWindow({
+      // Assemble all 4 separated layers: System Prompt + Conversation History + Document Context + Tool Results
+      const context = assemblePromptLayers({
+        systemPrompt: systemPromptLayer,
         history: historyForPrompt,
-        systemPrompt: effectiveSystemPrompt,
+        ragOverrides,
+        toolResults: executedTools,
         contextLength: contextBudget,
         maxNewTokens: settings.generation.maxNewTokens,
-        ragOverrides,
       });
 
       if (context.truncated) {
@@ -790,18 +844,68 @@ export default function App() {
         });
         cancelStreamFrame();
 
-        const finalText = baseContent + result.text;
-        const turnTokens = result.metrics.outputTokens ?? 0;
+        let activeResult = result;
+        let allToolResults = executedTools;
+
+        // Optional single round-trip if a local model emits <tool_call>{...}</tool_call>
+        if (!result.stopped && executedTools.length === 0) {
+          const requestedToolCalls = parseModelToolCalls(result.text);
+          if (requestedToolCalls.length > 0 && !controller.signal.aborted) {
+            const followUpTools: ToolExecutionRecord[] = [];
+            for (const call of requestedToolCalls) {
+              followUpTools.push(await executeToolCall(call, toolContext));
+            }
+            allToolResults = followUpTools;
+            if (activeConversationIdRef.current === conversation.id) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsg.id ? { ...m, content: '', toolResults: allToolResults } : m
+                )
+              );
+            }
+            const refreshedContext = assemblePromptLayers({
+              systemPrompt: systemPromptLayer,
+              history: historyForPrompt,
+              ragOverrides,
+              toolResults: allToolResults,
+              contextLength: contextBudget,
+              maxNewTokens: settings.generation.maxNewTokens,
+            });
+            const refreshedMaxNew = Math.max(
+              64,
+              Math.min(
+                settings.generation.maxNewTokens,
+                contextBudget - refreshedContext.estimatedInputTokens - 16
+              )
+            );
+            activeResult = await modelManager.generate(
+              refreshedContext.messages,
+              { ...settings.generation, maxNewTokens: refreshedMaxNew },
+              {
+                signal: controller.signal,
+                onToken: (partial) => {
+                  partialContent = partial;
+                  pendingFrameContent = baseContent + partial;
+                  scheduleStreamCommit();
+                },
+              }
+            );
+            cancelStreamFrame();
+          }
+        }
+
+        const finalText = baseContent + activeResult.text;
+        const turnTokens = activeResult.metrics.outputTokens ?? 0;
         const totalOutputTokens = previousOutputTokens + turnTokens;
         const mergedMetrics = {
-          ...result.metrics,
+          ...activeResult.metrics,
           outputTokens: totalOutputTokens > 0 ? totalOutputTokens : undefined,
         };
 
         const versionPatch =
           preserveVersionsFrom && preserveVersionsFrom.length > 0
             ? (() => {
-                const nextStatus = result.stopped ? 'stopped' : 'complete';
+                const nextStatus = activeResult.stopped ? 'stopped' : 'complete';
                 const nextVersions: MessageVersion[] = [
                   ...preserveVersionsFrom,
                   {
@@ -811,6 +915,7 @@ export default function App() {
                     runtime: statusSnap.runtime ?? undefined,
                     metrics: mergedMetrics,
                     createdAt: Date.now(),
+                    ...(allToolResults.length > 0 ? { toolResults: allToolResults } : {}),
                   },
                 ];
                 return { versions: nextVersions, activeVersionIndex: nextVersions.length - 1 };
@@ -820,11 +925,12 @@ export default function App() {
         const finalMsg: ChatMessage = {
           ...assistantMsg,
           content: finalText,
-          status: result.stopped ? 'stopped' : 'complete',
+          status: activeResult.stopped ? 'stopped' : 'complete',
           modelId: statusSnap.modelId ?? undefined,
           runtime: statusSnap.runtime ?? undefined,
           metrics: mergedMetrics,
           estimatedTokens: estimateTokens(finalText),
+          ...(allToolResults.length > 0 ? { toolResults: allToolResults } : {}),
           ...versionPatch,
         };
         await saveMessage(finalMsg);
@@ -918,6 +1024,7 @@ export default function App() {
       }
     },
     [
+      conversations,
       folders,
       refreshStats,
       settings.generation,
@@ -1120,6 +1227,7 @@ export default function App() {
                   runtime: existing.runtime,
                   metrics: existing.metrics,
                   createdAt: existing.createdAt,
+                  ...(existing.toolResults?.length ? { toolResults: existing.toolResults } : {}),
                 },
               ]
             : [];
@@ -1166,6 +1274,7 @@ export default function App() {
         modelId: chosen.modelId,
         runtime: chosen.runtime,
         metrics: chosen.metrics,
+        toolResults: chosen.toolResults,
         estimatedTokens: estimateTokens(chosen.content),
         activeVersionIndex: clamped,
       };

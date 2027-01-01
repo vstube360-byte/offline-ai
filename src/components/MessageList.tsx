@@ -288,6 +288,23 @@ const MessageRow = memo(function MessageRow({
         )}
       </div>
 
+      {msg.toolResults && msg.toolResults.length > 0 && (
+        <details className="thinking-block">
+          <summary className="thinking-summary">
+            Used {msg.toolResults.length} local tool{msg.toolResults.length === 1 ? '' : 's'}:{' '}
+            {msg.toolResults.map((t) => t.tool).join(', ')}
+          </summary>
+          <div className="thinking-content">
+            {msg.toolResults
+              .map(
+                (t) =>
+                  `${t.tool} (${t.status === 'ok' ? `${t.durationMs}ms` : 'error'}) — ${t.summary}\n${t.output}`
+              )
+              .join('\n\n')}
+          </div>
+        </details>
+      )}
+
       {isStreamingEmpty ? (
         <div className="typing-indicator" aria-label="Generating response">
           <span className="typing-dot" />
