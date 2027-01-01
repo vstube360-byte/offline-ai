@@ -731,7 +731,27 @@ export class WebLLMAdapter implements InferenceAdapter {
       return this.unloadPromise;
     }
 
+    // Fast path: nothing active to tear down; never leave unloadPromise set.
+    if (!this.activeGeneration && !this.engine && !this.worker && !this.pendingUnload) {
+      this.activeModelSupportsVision = false;
+      this.unloading = false;
+      this.unloadPromise = null;
+      this.status = {
+        modelId: null,
+        runtime: 'webllm',
+        backend: 'webgpu',
+        state: 'not-downloaded',
+        progress: 0,
+        progressText: '',
+        initTimeMs: null,
+        errorMessage: null,
+        usingWorker: false,
+      };
+      return Promise.resolve();
+    }
+
     this.unloading = true;
+    let completed = false;
     const promise = (async () => {
       try {
         if (this.activeGeneration) {
@@ -780,10 +800,23 @@ export class WebLLMAdapter implements InferenceAdapter {
         this.pendingUnload = false;
 
         if (engine) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            await engine.unload();
+            const unloadOutcome = await Promise.race([
+              engine.unload().then(() => 'done' as const),
+              new Promise<'timeout'>((resolve) => {
+                timer = setTimeout(() => resolve('timeout'), 3000);
+              }),
+            ]);
+            if (unloadOutcome === 'timeout') {
+              console.warn('[OAi][WebLLM] engine.unload() timed out; continuing teardown and terminating worker if present.');
+            }
           } catch (err) {
             console.warn('[OAi][WebLLM] engine.unload() threw during teardown:', err);
+          } finally {
+            if (timer !== undefined) {
+              clearTimeout(timer);
+            }
           }
         }
         if (worker) {
@@ -802,12 +835,15 @@ export class WebLLMAdapter implements InferenceAdapter {
           usingWorker: false,
         };
       } finally {
+        completed = true;
         this.unloading = false;
         this.unloadPromise = null;
       }
     })();
 
-    this.unloadPromise = promise;
+    if (!completed) {
+      this.unloadPromise = promise;
+    }
     return promise;
   }
 }

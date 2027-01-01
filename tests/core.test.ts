@@ -1464,5 +1464,87 @@ test('WebLLMAdapter never calls engine.unload() on timeout while main-thread gen
   assert.deepEqual(events, ['interrupt', 'stream-exit', 'engine-unload']);
 });
 
+test('idle unload() before load never leaves unloadPromise stuck for subsequent generate()', async () => {
+  // Mirrors WebLLMAdapter.initialize() calling await this.unload() on a fresh adapter.
+  const adapter = new WebLLMAdapter();
+  await adapter.unload();
+
+  attachFakeWebLLMEngine(adapter, {
+    chat: {
+      completions: {
+        create: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] };
+          },
+        }),
+      },
+    },
+    interruptGenerate: () => {},
+    unload: async () => {},
+  });
+
+  const adapterRes = await adapter.generate([{ role: 'user', content: 'hi' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    onToken: () => {},
+  });
+  assert.equal(adapterRes.text, 'OK');
+
+  // Mirrors ModelManager.unloadActiveModel() called with no active adapter, then generating once loaded.
+  const internal = modelManager as unknown as {
+    activeAdapter: {
+      generate: (msgs: unknown, opts: { onToken: (full: string, delta: string) => void }) => Promise<unknown>;
+      stop: () => void;
+      unload: () => Promise<void>;
+    } | null;
+    status: {
+      modelId: string | null;
+      runtime: 'webllm' | null;
+      backend: 'webgpu' | null;
+      state: string;
+      progress: number;
+      progressText: string;
+      initTimeMs: number | null;
+      errorMessage: string | null;
+      usingWorker: boolean;
+    };
+  };
+  const origAdapter = internal.activeAdapter;
+  const origStatus = { ...internal.status };
+  try {
+    internal.activeAdapter = null;
+    await modelManager.unloadActiveModel();
+
+    internal.status = {
+      modelId: 'qwen2.5-0.5b-instruct',
+      runtime: 'webllm',
+      backend: 'webgpu',
+      state: 'loaded',
+      progress: 1,
+      progressText: 'Model ready',
+      initTimeMs: 5,
+      errorMessage: null,
+      usingWorker: true,
+    };
+    internal.activeAdapter = {
+      generate: async () => ({
+        text: 'Manager OK',
+        stopped: false,
+        metrics: { totalTimeMs: 5, outputTokens: 2, finishReason: 'stop' },
+      }),
+      stop: () => {},
+      unload: async () => {},
+    };
+
+    const mgrRes = await modelManager.generate([{ role: 'user', content: 'hi' }], DEFAULT_GENERATION_PARAMS, {
+      onToken: () => {},
+    });
+    assert.equal(mgrRes.text, 'Manager OK');
+  } finally {
+    internal.activeAdapter = origAdapter;
+    internal.status = origStatus;
+  }
+});
+
+
 
 

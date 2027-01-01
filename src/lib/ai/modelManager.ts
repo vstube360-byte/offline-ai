@@ -510,6 +510,7 @@ class ModelManager {
       return this.unloadPromise;
     }
 
+    let completed = false;
     const promise = (async () => {
       try {
         const prevModelId = this.status.modelId;
@@ -558,11 +559,14 @@ class ModelManager {
         this.status = { ...EMPTY_STATUS };
         this.emit();
       } finally {
+        completed = true;
         this.unloadPromise = null;
       }
     })();
 
-    this.unloadPromise = promise;
+    if (!completed) {
+      this.unloadPromise = promise;
+    }
     return promise;
   }
 
