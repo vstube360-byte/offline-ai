@@ -21,6 +21,7 @@ import {
   normalizeAIError,
 } from '../src/lib/ai/errorHandler.ts';
 import { modelManager } from '../src/lib/ai/modelManager.ts';
+import { WebLLMAdapter } from '../src/lib/ai/runtimes/webllmAdapter.ts';
 import {
   BUILTIN_MODELS,
   assessModelCompatibility,
@@ -970,4 +971,498 @@ test('planToolCallsForTurn covers broad natural intents with clean query extract
   assert.equal(planToolCallsForTurn('v1.2.3', []).length, 0);
   assert.equal(planToolCallsForTurn('Tell me a short story about rain.', []).length, 0);
 });
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function attachFakeWebLLMEngine(
+  adapter: WebLLMAdapter,
+  fakeEngine: {
+    chat: { completions: { create: (opts: unknown) => Promise<AsyncIterable<unknown>> } };
+    interruptGenerate: () => void;
+    unload: () => Promise<void>;
+  },
+  modelId = 'qwen2.5-0.5b-instruct',
+  supportsVision = false
+) {
+  const internal = adapter as unknown as {
+    engine: unknown;
+    activeModelSupportsVision: boolean;
+    status: {
+      modelId: string | null;
+      runtime: 'webllm';
+      backend: 'webgpu';
+      state: string;
+      progress: number;
+      progressText: string;
+      initTimeMs: number | null;
+      errorMessage: string | null;
+      usingWorker: boolean;
+    };
+  };
+  internal.engine = fakeEngine;
+  internal.activeModelSupportsVision = supportsVision;
+  internal.status = {
+    modelId,
+    runtime: 'webllm',
+    backend: 'webgpu',
+    state: 'loaded',
+    progress: 1,
+    progressText: 'Model ready',
+    initTimeMs: 10,
+    errorMessage: null,
+    usingWorker: true,
+  };
+}
+
+function makeTrackedAbortController() {
+  const controller = new AbortController();
+  let added = 0;
+  let removed = 0;
+  const origAdd = controller.signal.addEventListener.bind(controller.signal);
+  const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+  controller.signal.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+    if (type === 'abort') added += 1;
+    return origAdd(type, listener, opts);
+  }) as typeof controller.signal.addEventListener;
+  controller.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+    if (type === 'abort') removed += 1;
+    return origRemove(type, listener, opts);
+  }) as typeof controller.signal.removeEventListener;
+  return {
+    controller,
+    get added() {
+      return added;
+    },
+    get removed() {
+      return removed;
+    },
+  };
+}
+
+test('errorHandler classifies disposed-resource errors explicitly without hiding raw details', () => {
+  const orig = new Error('Object has already been disposed.');
+  const normalized = normalizeAIError(orig, 'GENERATION_FAILED');
+  assert.equal(normalized.code, 'RESOURCE_DISPOSED');
+  assert.equal(normalized.details, 'Object has already been disposed.');
+  assert.equal((normalized as Error & { cause?: unknown }).cause, orig);
+});
+
+test('WebLLMAdapter handles normal, repeated, and stopped generations cleanly with no leaked listeners', async () => {
+  const adapter = new WebLLMAdapter();
+  let createCalls = 0;
+  let interruptCalls = 0;
+  const secondTokenGate = createDeferred<void>();
+  let secondStreamInterrupted = false;
+
+  attachFakeWebLLMEngine(adapter, {
+    chat: {
+      completions: {
+        create: async () => {
+          createCalls += 1;
+          const callNum = createCalls;
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { choices: [{ delta: { content: `Chunk ${callNum}A ` } }] };
+              if (callNum === 2) {
+                await secondTokenGate.promise;
+                if (secondStreamInterrupted) return;
+              }
+              yield {
+                choices: [{ delta: { content: `Chunk ${callNum}B` }, finish_reason: 'stop' }],
+                usage: { completion_tokens: 4 },
+              };
+            },
+          };
+        },
+      },
+    },
+    interruptGenerate: () => {
+      interruptCalls += 1;
+      secondStreamInterrupted = true;
+      secondTokenGate.resolve();
+    },
+    unload: async () => {},
+  });
+
+  // 1. Normal generation
+  const tracked1 = makeTrackedAbortController();
+  const seen1: string[] = [];
+  const res1 = await adapter.generate([{ role: 'user', content: 'hi' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    signal: tracked1.controller.signal,
+    onToken: (full) => seen1.push(full),
+  });
+  assert.equal(res1.stopped, false);
+  assert.equal(res1.text, 'Chunk 1A Chunk 1B');
+  assert.equal(res1.metrics.finishReason, 'stop');
+  assert.equal(res1.metrics.outputTokens, 4);
+  assert.equal(seen1.length, 2);
+  assert.equal(tracked1.added, 1);
+  assert.equal(tracked1.removed, 1);
+
+  // 2. Stopping active generation via stop()
+  const tracked2 = makeTrackedAbortController();
+  const gen2 = adapter.generate([{ role: 'user', content: 'stream' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    signal: tracked2.controller.signal,
+    onToken: (full) => {
+      if (full.includes('Chunk 2A')) {
+        adapter.stop();
+      }
+    },
+  });
+  const res2 = await gen2;
+  assert.equal(interruptCalls, 1);
+  assert.equal(res2.stopped, true);
+  assert.equal(res2.metrics.finishReason, 'abort');
+  assert.equal(res2.text, 'Chunk 2A ');
+  assert.equal(tracked2.added, 1);
+  assert.equal(tracked2.removed, 1);
+
+  // 3. Repeated generation immediately after stop must NOT inherit cancelled state
+  const tracked3 = makeTrackedAbortController();
+  const res3 = await adapter.generate([{ role: 'user', content: 'again' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    signal: tracked3.controller.signal,
+    onToken: () => {},
+  });
+  assert.equal(res3.stopped, false);
+  assert.equal(res3.text, 'Chunk 3A Chunk 3B');
+  assert.equal(tracked3.added, 1);
+  assert.equal(tracked3.removed, 1);
+});
+
+test('WebLLMAdapter blocks concurrent generation and defers engine.unload() until active stream finishes', async () => {
+  const adapter = new WebLLMAdapter();
+  const events: string[] = [];
+  const holdStream = createDeferred<void>();
+  let unloadCalls = 0;
+
+  attachFakeWebLLMEngine(adapter, {
+    chat: {
+      completions: {
+        create: async () => ({
+          async *[Symbol.asyncIterator]() {
+            events.push('token-1');
+            yield { choices: [{ delta: { content: 'Hello ' } }] };
+            await holdStream.promise;
+            events.push('stream-exit');
+          },
+        }),
+      },
+    },
+    interruptGenerate: () => {
+      events.push('interrupt');
+      holdStream.resolve();
+    },
+    unload: async () => {
+      unloadCalls += 1;
+      events.push('engine-unload');
+    },
+  });
+
+  const firstTokenSeen = createDeferred<void>();
+  const genPromise = adapter.generate([{ role: 'user', content: 'long' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    onToken: () => firstTokenSeen.resolve(),
+  });
+
+  await firstTokenSeen.promise;
+
+  // Concurrent generate must fail explicitly instead of sharing the active engine
+  await assert.rejects(
+    () =>
+      adapter.generate([{ role: 'user', content: 'concurrent' }], {
+        params: DEFAULT_GENERATION_PARAMS,
+        onToken: () => {},
+      }),
+    (err: unknown) => err instanceof LocalAIError && err.code === 'GENERATION_FAILED' && /already in progress/i.test(err.message)
+  );
+
+  // Overlapping unload calls coalesce and MUST wait for stream-exit before engine.unload()
+  const unload1 = adapter.unload();
+  const unload2 = adapter.unload();
+  const [genRes] = await Promise.all([genPromise, unload1, unload2]);
+
+  assert.equal(genRes.stopped, true);
+  assert.equal(unloadCalls, 1);
+  assert.ok(events.indexOf('interrupt') < events.indexOf('engine-unload'));
+  assert.ok(events.indexOf('stream-exit') < events.indexOf('engine-unload'));
+  assert.equal(adapter.getStatus().modelId, null);
+});
+
+test('WebLLMAdapter surfaces disposed/device-lost errors honestly without retrying and cleans up after stream exits', async () => {
+  for (const scenario of [
+    { raw: 'Object has already been disposed.', expectedCode: 'RESOURCE_DISPOSED' },
+    { raw: 'Device was lost. Detailed error: [object GPUDeviceLostInfo].', expectedCode: 'OUT_OF_MEMORY' },
+  ] as const) {
+    const adapter = new WebLLMAdapter();
+    const events: string[] = [];
+    let createCalls = 0;
+
+    attachFakeWebLLMEngine(adapter, {
+      chat: {
+        completions: {
+          create: async () => {
+            createCalls += 1;
+            return {
+              async *[Symbol.asyncIterator]() {
+                yield { choices: [{ delta: { content: 'Partial' } }] };
+                events.push('throw');
+                throw new Error(scenario.raw);
+              },
+            };
+          },
+        },
+      },
+      interruptGenerate: () => {},
+      unload: async () => {
+        events.push('unload');
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        adapter.generate([{ role: 'user', content: 'test' }], {
+          params: DEFAULT_GENERATION_PARAMS,
+          onToken: () => {},
+        }),
+      (err: unknown) =>
+        err instanceof LocalAIError &&
+        err.code === scenario.expectedCode &&
+        err.details === scenario.raw
+    );
+
+    assert.equal(createCalls, 1, 'must not auto-retry fatal errors');
+    assert.deepEqual(events, ['throw', 'unload']);
+    assert.equal(adapter.getStatus().state, 'failed');
+    assert.ok(adapter.getStatus().errorMessage);
+  }
+});
+
+test('WebLLMAdapter rejects image input on text-only model without attaching abort listener', async () => {
+  const adapter = new WebLLMAdapter();
+  attachFakeWebLLMEngine(
+    adapter,
+    {
+      chat: {
+        completions: {
+          create: async () => ({
+            async *[Symbol.asyncIterator]() {},
+          }),
+        },
+      },
+      interruptGenerate: () => {},
+      unload: async () => {},
+    },
+    'qwen2.5-0.5b-instruct',
+    false
+  );
+
+  const tracked = makeTrackedAbortController();
+  await assert.rejects(
+    () =>
+      adapter.generate([{ role: 'user', content: 'describe', images: ['data:image/png;base64,AAAA'] }], {
+        params: DEFAULT_GENERATION_PARAMS,
+        signal: tracked.controller.signal,
+        onToken: () => {},
+      }),
+    (err: unknown) => err instanceof LocalAIError && err.code === 'UNSUPPORTED_MODEL'
+  );
+  assert.equal(tracked.added, 0);
+  assert.equal(tracked.removed, 0);
+});
+
+test('ModelManager prevents concurrent generation and stops/waits before unloading during model switch', async () => {
+  const internal = modelManager as unknown as {
+    activeAdapter: {
+      generate: (msgs: unknown, opts: { onToken: (full: string, delta: string) => void }) => Promise<unknown>;
+      stop: () => void;
+      unload: () => Promise<void>;
+    } | null;
+    activeVariant: unknown;
+    status: {
+      modelId: string | null;
+      runtime: 'webllm' | null;
+      backend: 'webgpu' | null;
+      state: string;
+      progress: number;
+      progressText: string;
+      initTimeMs: number | null;
+      errorMessage: string | null;
+      usingWorker: boolean;
+    };
+  };
+
+  const origAdapter = internal.activeAdapter;
+  const origVariant = internal.activeVariant;
+  const origStatus = { ...internal.status };
+  const events: string[] = [];
+  const holdGen = createDeferred<void>();
+  const startedGen = createDeferred<void>();
+
+  try {
+    internal.status = {
+      modelId: 'qwen2.5-0.5b-instruct',
+      runtime: 'webllm',
+      backend: 'webgpu',
+      state: 'loaded',
+      progress: 1,
+      progressText: 'Model ready',
+      initTimeMs: 5,
+      errorMessage: null,
+      usingWorker: true,
+    };
+    internal.activeAdapter = {
+      generate: async (_msgs, opts) => {
+        events.push('gen-start');
+        opts.onToken('Hi', 'Hi');
+        startedGen.resolve();
+        await holdGen.promise;
+        events.push('gen-end');
+        return {
+          text: 'Hi',
+          stopped: true,
+          metrics: { totalTimeMs: 10, outputTokens: 1, finishReason: 'abort' },
+        };
+      },
+      stop: () => {
+        events.push('stop');
+        holdGen.resolve();
+      },
+      unload: async () => {
+        events.push('unload');
+      },
+    };
+
+    const genPromise = modelManager.generate([{ role: 'user', content: 'hi' }], DEFAULT_GENERATION_PARAMS, {
+      onToken: () => {},
+    });
+    await startedGen.promise;
+
+    await assert.rejects(
+      () =>
+        modelManager.generate([{ role: 'user', content: 'second' }], DEFAULT_GENERATION_PARAMS, {
+          onToken: () => {},
+        }),
+      (err: unknown) => err instanceof LocalAIError && err.code === 'GENERATION_FAILED'
+    );
+
+    const unloadPromise = modelManager.unloadActiveModel();
+    await Promise.all([genPromise, unloadPromise]);
+
+    assert.deepEqual(events, ['gen-start', 'stop', 'gen-end', 'unload']);
+    assert.equal(modelManager.isModelLoaded(), false);
+  } finally {
+    internal.activeAdapter = origAdapter;
+    internal.activeVariant = origVariant;
+    internal.status = origStatus;
+  }
+});
+
+test('WebLLMAdapter coordinates stop() with unload() without double-interrupting', async () => {
+  const adapter = new WebLLMAdapter();
+  let interruptCalls = 0;
+  let unloadCalls = 0;
+  const gate = createDeferred<void>();
+  const started = createDeferred<void>();
+
+  attachFakeWebLLMEngine(adapter, {
+    chat: {
+      completions: {
+        create: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { choices: [{ delta: { content: 'A' } }] };
+            started.resolve();
+            await gate.promise;
+          },
+        }),
+      },
+    },
+    interruptGenerate: () => {
+      interruptCalls += 1;
+    },
+    unload: async () => {
+      unloadCalls += 1;
+    },
+  });
+
+  const genPromise = adapter.generate([{ role: 'user', content: 'test' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    onToken: () => {},
+  });
+  await started.promise;
+
+  // Call stop() then immediately unload(); interruptGenerate should only fire once.
+  adapter.stop();
+  const unloadPromise = adapter.unload();
+  assert.equal(unloadCalls, 0, 'unload() must wait for active generation before calling engine.unload()');
+  assert.equal(interruptCalls, 1);
+
+  gate.resolve();
+  const [res] = await Promise.all([genPromise, unloadPromise]);
+  assert.equal(res.stopped, true);
+  assert.equal(interruptCalls, 1);
+  assert.equal(unloadCalls, 1);
+});
+
+test('WebLLMAdapter never calls engine.unload() on timeout while main-thread generation is still active', async () => {
+  const adapter = new WebLLMAdapter();
+  const internal = adapter as unknown as {
+    waitForActiveGenerationToSettle: (timeoutMs?: number) => Promise<'settled' | 'timeout'>;
+  };
+  const origWait = internal.waitForActiveGenerationToSettle.bind(adapter);
+  // Shorten timeout only for this test
+  internal.waitForActiveGenerationToSettle = () => origWait(15);
+
+  const events: string[] = [];
+  const gate = createDeferred<void>();
+  const started = createDeferred<void>();
+
+  attachFakeWebLLMEngine(adapter, {
+    chat: {
+      completions: {
+        create: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { choices: [{ delta: { content: 'B' } }] };
+            started.resolve();
+            await gate.promise;
+            events.push('stream-exit');
+          },
+        }),
+      },
+    },
+    interruptGenerate: () => {
+      events.push('interrupt');
+      // Intentionally ignore interrupt past timeout to simulate slow GPU decode/prefill
+    },
+    unload: async () => {
+      events.push('engine-unload');
+    },
+  });
+
+  const genPromise = adapter.generate([{ role: 'user', content: 'slow' }], {
+    params: DEFAULT_GENERATION_PARAMS,
+    onToken: () => {},
+  });
+  await started.promise;
+
+  await adapter.unload();
+  assert.ok(!events.includes('engine-unload'), 'engine.unload() MUST NOT run while generation is still active');
+
+  gate.resolve();
+  const genRes = await genPromise;
+  assert.equal(genRes.stopped, true);
+  assert.deepEqual(events, ['interrupt', 'stream-exit', 'engine-unload']);
+});
+
+
 

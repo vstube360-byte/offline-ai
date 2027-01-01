@@ -6,6 +6,7 @@ export type AIErrorCode =
   | 'DOWNLOAD_FAILED'
   | 'CORRUPT_MODEL'
   | 'OUT_OF_MEMORY'
+  | 'RESOURCE_DISPOSED'
   | 'QUOTA_EXCEEDED'
   | 'INDEXEDDB_ERROR'
   | 'WORKER_CRASH'
@@ -75,6 +76,20 @@ export function normalizeAIError(err: unknown, fallbackCode: AIErrorCode = 'UNKN
     return new LocalAIError(
       'OUT_OF_MEMORY',
       'Your GPU ran out of memory or reset while loading/running this model. Close other tabs or switch to a smaller model (such as Qwen2.5 0.5B or SmolLM2 360M).',
+      { recoverable: true, details: rawMsg, cause: err }
+    );
+  }
+
+  if (
+    lower.includes('already been disposed') ||
+    lower.includes('has been disposed') ||
+    lower.includes('object is disposed') ||
+    lower.includes('was disposed') ||
+    lower.includes('disposed object')
+  ) {
+    return new LocalAIError(
+      'RESOURCE_DISPOSED',
+      'A GPU or model resource was disposed while generating. Reload the model (or switch to a smaller model) to continue.',
       { recoverable: true, details: rawMsg, cause: err }
     );
   }

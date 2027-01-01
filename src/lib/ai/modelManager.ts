@@ -59,6 +59,8 @@ class ModelManager {
   private loadAbortController: AbortController | null = null;
   private activeLoadId = 0;
   private cancelledLoadId = -1;
+  private activeGenerationPromise: Promise<void> | null = null;
+  private unloadPromise: Promise<void> | null = null;
   private listeners = new Set<StateListener>();
   private initialized = false;
 
@@ -354,7 +356,7 @@ class ModelManager {
     // Cancel any prior in-flight load and enforce a single model in memory before creating a new controller
     this.cancelLoadOrDownload();
     const loadId = ++this.activeLoadId;
-    if (this.activeAdapter) {
+    if (this.activeAdapter || this.activeGenerationPromise || this.unloadPromise) {
       await this.unloadActiveModel();
     }
     if (this.activeLoadId !== loadId || this.cancelledLoadId === loadId) {
@@ -502,37 +504,66 @@ class ModelManager {
     }
   }
 
-  async unloadActiveModel(): Promise<void> {
+  unloadActiveModel(): Promise<void> {
     this.cancelLoadOrDownload();
-    const prevModelId = this.status.modelId;
-    const prevRuntime = this.status.runtime;
+    if (this.unloadPromise) {
+      return this.unloadPromise;
+    }
 
-    if (this.activeAdapter) {
+    const promise = (async () => {
       try {
-        await this.activeAdapter.unload();
-      } catch {
-        // continue resetting state
-      }
-      this.activeAdapter = null;
-      this.activeVariant = null;
-    }
+        const prevModelId = this.status.modelId;
+        const prevRuntime = this.status.runtime;
+        const adapter = this.activeAdapter;
 
-    if (prevModelId && prevRuntime) {
-      const key = this.recordKey(prevModelId, prevRuntime);
-      const existing = this.records.get(key);
-      if (existing && existing.state === 'loaded') {
-        const nextRec: ModelRecord = {
-          ...existing,
-          state: existing.cachedAt ? 'cached' : 'not-downloaded',
-          lastUpdatedAt: Date.now(),
-        };
-        this.records.set(key, nextRec);
-        await saveModelRecord(nextRec);
-      }
-    }
+        if (this.activeGenerationPromise) {
+          console.debug('[OAi][ModelManager] Stopping active generation before unloading model:', {
+            modelId: prevModelId,
+            runtime: prevRuntime,
+          });
+          adapter?.stop();
+          await this.activeGenerationPromise;
+        }
 
-    this.status = { ...EMPTY_STATUS };
-    this.emit();
+        if (adapter) {
+          try {
+            await adapter.unload();
+          } catch (err) {
+            console.warn('[OAi][ModelManager] Adapter unload threw during teardown:', {
+              modelId: prevModelId,
+              runtime: prevRuntime,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+          if (this.activeAdapter === adapter) {
+            this.activeAdapter = null;
+            this.activeVariant = null;
+          }
+        }
+
+        if (prevModelId && prevRuntime) {
+          const key = this.recordKey(prevModelId, prevRuntime);
+          const existing = this.records.get(key);
+          if (existing && existing.state === 'loaded') {
+            const nextRec: ModelRecord = {
+              ...existing,
+              state: existing.cachedAt ? 'cached' : 'not-downloaded',
+              lastUpdatedAt: Date.now(),
+            };
+            this.records.set(key, nextRec);
+            await saveModelRecord(nextRec);
+          }
+        }
+
+        this.status = { ...EMPTY_STATUS };
+        this.emit();
+      } finally {
+        this.unloadPromise = null;
+      }
+    })();
+
+    this.unloadPromise = promise;
+    return promise;
   }
 
   async deleteCachedModel(modelId: string, runtime: RuntimeId): Promise<void> {
@@ -575,24 +606,61 @@ class ModelManager {
       onToken: (partialText: string, tokenDelta: string) => void;
     }
   ): Promise<GenerateResult> {
-    if (!this.activeAdapter || this.status.state !== 'loaded') {
+    if (this.unloadPromise) {
+      throw new LocalAIError(
+        'NO_MODEL_LOADED',
+        'The active model is unloading. Wait for unloading to finish or reload a model.'
+      );
+    }
+    if (this.activeGenerationPromise) {
+      throw new LocalAIError(
+        'GENERATION_FAILED',
+        'Another response is still generating. Stop it or wait before sending again.'
+      );
+    }
+    const adapter = this.activeAdapter;
+    if (!adapter || this.status.state !== 'loaded') {
       throw new LocalAIError(
         'NO_MODEL_LOADED',
         'No local AI model is loaded. Open the model selector in the header to download and load a model.'
       );
     }
+
+    let resolveSettled!: () => void;
+    const settledPromise = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    this.activeGenerationPromise = settledPromise;
+
+    let fatalError: LocalAIError | null = null;
     try {
-      return await this.activeAdapter.generate(messages, {
+      return await adapter.generate(messages, {
         params,
         signal: options.signal,
         onToken: options.onToken,
       });
     } catch (err) {
       const normalized = normalizeAIError(err, 'GENERATION_FAILED');
-      if (normalized.code === 'OUT_OF_MEMORY') {
-        await this.unloadActiveModel().catch(() => undefined);
+      console.error('[OAi][ModelManager] Generation failed:', {
+        modelId: this.status.modelId,
+        runtime: this.status.runtime,
+        code: normalized.code,
+        details: normalized.details ?? (err instanceof Error ? err.message : String(err)),
+      });
+      if (normalized.code === 'OUT_OF_MEMORY' || normalized.code === 'RESOURCE_DISPOSED') {
+        fatalError = normalized;
       }
       throw normalized;
+    } finally {
+      if (this.activeGenerationPromise === settledPromise) {
+        this.activeGenerationPromise = null;
+      }
+      resolveSettled();
+      if (fatalError && this.activeAdapter === adapter) {
+        await this.unloadActiveModel().catch((unloadErr) => {
+          console.warn('[OAi][ModelManager] Cleanup unload after fatal generation error failed:', unloadErr);
+        });
+      }
     }
   }
 

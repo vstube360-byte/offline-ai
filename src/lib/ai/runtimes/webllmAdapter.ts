@@ -126,11 +126,26 @@ async function waitForWorkerReady(worker: Worker, signal?: AbortSignal, timeoutM
   );
 }
 
+interface ActiveGeneration {
+  id: number;
+  engine: MLCEngineInterface;
+  cancelled: boolean;
+  interruptSent: boolean;
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+const UNLOAD_WAIT_TIMEOUT_MS = 10000;
+
 export class WebLLMAdapter implements InferenceAdapter {
   readonly runtimeId = 'webllm' as const;
   private engine: MLCEngineInterface | null = null;
   private worker: Worker | null = null;
-  private stopRequested = false;
+  private activeGenerationId = 0;
+  private activeGeneration: ActiveGeneration | null = null;
+  private unloadPromise: Promise<void> | null = null;
+  private unloading = false;
+  private pendingUnload = false;
   private activeModelSupportsVision = false;
   private status: ActiveModelStatus = {
     modelId: null,
@@ -392,7 +407,9 @@ export class WebLLMAdapter implements InferenceAdapter {
       }
 
       if (signal?.aborted) {
-        await engine.unload().catch(() => undefined);
+        await engine.unload().catch((unloadErr) => {
+          console.warn('[OAi][WebLLM] Failed to unload aborted engine during initialize:', unloadErr);
+        });
         if (this.worker) {
           this.worker.terminate();
           this.worker = null;
@@ -423,7 +440,9 @@ export class WebLLMAdapter implements InferenceAdapter {
       });
       return this.getStatus();
     } catch (err) {
-      await this.unload().catch(() => undefined);
+      await this.unload().catch((unloadErr) => {
+        console.warn('[OAi][WebLLM] Failed to clean up after initialize error:', unloadErr);
+      });
       const normalized = normalizeAIError(err, 'WEBGPU_INIT_FAILED');
       this.status = {
         ...this.status,
@@ -434,30 +453,73 @@ export class WebLLMAdapter implements InferenceAdapter {
     }
   }
 
+  private interruptGeneration(gen: ActiveGeneration, reason: string): void {
+    gen.cancelled = true;
+    if (gen.interruptSent) return;
+    gen.interruptSent = true;
+    try {
+      gen.engine.interruptGenerate();
+    } catch (err) {
+      console.warn('[OAi][WebLLM] interruptGenerate() failed:', {
+        modelId: this.status.modelId,
+        generationId: gen.id,
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async waitForActiveGenerationToSettle(
+    timeoutMs = UNLOAD_WAIT_TIMEOUT_MS
+  ): Promise<'settled' | 'timeout'> {
+    const gen = this.activeGeneration;
+    if (!gen) return 'settled';
+
+    console.debug('[OAi][WebLLM] Waiting for active generation to settle before unload:', {
+      modelId: this.status.modelId,
+      generationId: gen.id,
+      alreadyStopped: gen.interruptSent,
+    });
+    this.interruptGeneration(gen, 'unload');
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
+    });
+
+    try {
+      return await Promise.race([
+        gen.promise.then(() => 'settled' as const),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async generate(messages: FormattedChatMessage[], options: GenerateOptions): Promise<GenerateResult> {
-    if (!this.engine) {
+    if (this.unloading || this.unloadPromise) {
+      throw new LocalAIError(
+        'NO_MODEL_LOADED',
+        'The active WebLLM model is unloading. Wait for it to finish or reload a model.'
+      );
+    }
+    const engine = this.engine;
+    if (!engine) {
       throw new LocalAIError('NO_MODEL_LOADED', 'No WebLLM model is loaded.');
     }
+    if (this.activeGeneration) {
+      throw new LocalAIError(
+        'GENERATION_FAILED',
+        'A generation is already in progress on this model. Stop it or wait for it to finish before starting another.'
+      );
+    }
 
-    this.stopRequested = false;
     const { params, signal, onToken } = options;
 
-    const onAbort = () => {
-      this.stopRequested = true;
-      try {
-        this.engine?.interruptGenerate();
-      } catch {
-        // ignore interrupt errors
-      }
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const startTime = performance.now();
-    let firstTokenTime: number | null = null;
-    let outputTokens = 0;
-    let accumulated = '';
-    let rawFinishReason: string | null = null;
-
+    // Validate capabilities BEFORE attaching listeners or registering active generation state.
     const hasImages = messages.some((m) => m.images && m.images.length > 0);
     if (hasImages && !this.activeModelSupportsVision) {
       throw new LocalAIError(
@@ -466,7 +528,52 @@ export class WebLLMAdapter implements InferenceAdapter {
       );
     }
 
+    const startTime = performance.now();
+    if (signal?.aborted) {
+      return {
+        text: '',
+        stopped: true,
+        metrics: {
+          totalTimeMs: Math.round(performance.now() - startTime),
+          outputTokens: 0,
+          modelId: this.status.modelId ?? undefined,
+          runtime: 'webllm',
+          backend: 'webgpu',
+          finishReason: 'abort',
+        },
+      };
+    }
+
+    let resolveGen!: () => void;
+    const genPromise = new Promise<void>((resolve) => {
+      resolveGen = resolve;
+    });
+    const gen: ActiveGeneration = {
+      id: ++this.activeGenerationId,
+      engine,
+      cancelled: false,
+      interruptSent: false,
+      promise: genPromise,
+      resolve: resolveGen,
+    };
+    this.activeGeneration = gen;
+
+    let firstTokenTime: number | null = null;
+    let outputTokens = 0;
+    let accumulated = '';
+    let rawFinishReason: string | null = null;
+    let deadEngineError: LocalAIError | null = null;
+    let rethrowError: LocalAIError | null = null;
+    let shouldDeferredUnload = false;
+    let result: GenerateResult | null = null;
+
+    const onAbort = () => {
+      this.interruptGeneration(gen, 'abort-signal');
+    };
+
     try {
+      signal?.addEventListener('abort', onAbort, { once: true });
+
       const apiMessages = messages.map((m) => {
         if (m.role === 'user' && m.images && m.images.length > 0) {
           return {
@@ -483,7 +590,7 @@ export class WebLLMAdapter implements InferenceAdapter {
         return { role: m.role, content: m.content };
       });
 
-      const stream = await this.engine.chat.completions.create({
+      const stream = await engine.chat.completions.create({
         messages: apiMessages,
         stream: true,
         stream_options: { include_usage: true },
@@ -497,8 +604,8 @@ export class WebLLMAdapter implements InferenceAdapter {
       });
 
       for await (const chunk of stream) {
-        if (this.stopRequested || signal?.aborted) {
-          this.stopRequested = true;
+        if (gen.cancelled || signal?.aborted || this.unloading) {
+          gen.cancelled = true;
           break;
         }
         const delta = chunk.choices?.[0]?.delta?.content ?? '';
@@ -522,15 +629,15 @@ export class WebLLMAdapter implements InferenceAdapter {
       const totalTimeMs = Math.round(performance.now() - startTime);
       const ttftMs = firstTokenTime !== null ? Math.round(firstTokenTime - startTime) : totalTimeMs;
       const decodeSeconds = Math.max(0.001, (totalTimeMs - (firstTokenTime !== null ? firstTokenTime - startTime : 0)) / 1000);
-      const finishReason: 'stop' | 'length' | 'abort' = this.stopRequested
+      const finishReason: 'stop' | 'length' | 'abort' = gen.cancelled
         ? 'abort'
         : rawFinishReason === 'length' || outputTokens >= params.maxNewTokens
           ? 'length'
           : 'stop';
 
-      return {
+      result = {
         text: accumulated,
-        stopped: this.stopRequested,
+        stopped: gen.cancelled,
         metrics: {
           timeToFirstTokenMs: ttftMs,
           totalTimeMs,
@@ -543,8 +650,8 @@ export class WebLLMAdapter implements InferenceAdapter {
         },
       };
     } catch (err) {
-      if (this.stopRequested || signal?.aborted) {
-        return {
+      if (gen.cancelled || signal?.aborted) {
+        result = {
           text: accumulated,
           stopped: true,
           metrics: {
@@ -556,56 +663,151 @@ export class WebLLMAdapter implements InferenceAdapter {
             finishReason: 'abort',
           },
         };
+      } else {
+        const normalized = normalizeAIError(err, 'GENERATION_FAILED');
+        console.error('[OAi][WebLLM] Generation error:', {
+          modelId: this.status.modelId,
+          generationId: gen.id,
+          code: normalized.code,
+          details: normalized.details ?? (err instanceof Error ? err.message : String(err)),
+          cause: err,
+        });
+        if (normalized.code === 'OUT_OF_MEMORY' || normalized.code === 'RESOURCE_DISPOSED') {
+          // Defer teardown until finally clears activeGeneration so unload never disposes mid-stream or deadlocks.
+          deadEngineError = normalized;
+        } else {
+          rethrowError = normalized;
+        }
       }
-      const normalized = normalizeAIError(err, 'GENERATION_FAILED');
-      if (normalized.code === 'OUT_OF_MEMORY') {
-        await this.unload().catch(() => undefined);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      if (this.activeGeneration === gen) {
+        this.activeGeneration = null;
+      }
+      gen.resolve();
+      if (this.pendingUnload) {
+        shouldDeferredUnload = true;
+        this.pendingUnload = false;
+      }
+    }
+
+    if (deadEngineError || shouldDeferredUnload) {
+      if (deadEngineError) {
+        console.warn('[OAi][WebLLM] Unloading dead engine after fatal generation error:', {
+          modelId: this.status.modelId,
+          code: deadEngineError.code,
+        });
+      } else {
+        console.debug('[OAi][WebLLM] Executing deferred unload after active generation settled.');
+      }
+      await this.unload().catch((unloadErr) => {
+        console.warn('[OAi][WebLLM] Cleanup unload after generation failed:', unloadErr);
+      });
+      if (deadEngineError) {
         this.status = {
           ...this.status,
           state: 'failed',
-          errorMessage: normalized.message,
+          errorMessage: deadEngineError.message,
         };
+        throw deadEngineError;
       }
-      throw normalized;
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
     }
+
+    if (rethrowError) {
+      throw rethrowError;
+    }
+
+    return result!;
   }
 
   stop(): void {
-    this.stopRequested = true;
-    try {
-      this.engine?.interruptGenerate();
-    } catch {
-      // ignore if engine isn't actively generating
-    }
+    const gen = this.activeGeneration;
+    if (!gen) return;
+    this.interruptGeneration(gen, 'stop-called');
   }
 
-  async unload(): Promise<void> {
-    this.stopRequested = true;
-    if (this.engine) {
+  unload(): Promise<void> {
+    if (this.unloadPromise) {
+      return this.unloadPromise;
+    }
+
+    this.unloading = true;
+    const promise = (async () => {
       try {
-        await this.engine.unload();
-      } catch {
-        // continue terminating worker
+        if (this.activeGeneration) {
+          const outcome = await this.waitForActiveGenerationToSettle();
+          if (outcome === 'timeout' && this.activeGeneration) {
+            if (this.worker) {
+              // Worker is unresponsive to interruptGenerate(): terminate the worker thread
+              // directly instead of calling engine.unload() while generation is still active.
+              console.warn('[OAi][WebLLM] Active worker generation timed out during unload; terminating worker without calling engine.unload().', {
+                modelId: this.status.modelId,
+                generationId: this.activeGeneration.id,
+              });
+              const worker = this.worker;
+              this.worker = null;
+              this.engine = null;
+              this.pendingUnload = false;
+              this.activeModelSupportsVision = false;
+              worker.terminate();
+              this.status = {
+                modelId: null,
+                runtime: 'webllm',
+                backend: 'webgpu',
+                state: 'not-downloaded',
+                progress: 0,
+                progressText: '',
+                initTimeMs: null,
+                errorMessage: null,
+                usingWorker: false,
+              };
+              return;
+            }
+            // Main-thread generation is still executing: never invoke engine.unload() mid-stream.
+            // Defer disposal until generate()'s finally block clears activeGeneration.
+            console.warn('[OAi][WebLLM] Main-thread generation still active at unload timeout; deferring engine.unload() until stream exits.', {
+              modelId: this.status.modelId,
+              generationId: this.activeGeneration.id,
+            });
+            this.pendingUnload = true;
+            return;
+          }
+        }
+        const engine = this.engine;
+        this.engine = null;
+        const worker = this.worker;
+        this.worker = null;
+        this.pendingUnload = false;
+
+        if (engine) {
+          try {
+            await engine.unload();
+          } catch (err) {
+            console.warn('[OAi][WebLLM] engine.unload() threw during teardown:', err);
+          }
+        }
+        if (worker) {
+          worker.terminate();
+        }
+        this.activeModelSupportsVision = false;
+        this.status = {
+          modelId: null,
+          runtime: 'webllm',
+          backend: 'webgpu',
+          state: 'not-downloaded',
+          progress: 0,
+          progressText: '',
+          initTimeMs: null,
+          errorMessage: null,
+          usingWorker: false,
+        };
+      } finally {
+        this.unloading = false;
+        this.unloadPromise = null;
       }
-      this.engine = null;
-    }
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
-    this.activeModelSupportsVision = false;
-    this.status = {
-      modelId: null,
-      runtime: 'webllm',
-      backend: 'webgpu',
-      state: 'not-downloaded',
-      progress: 0,
-      progressText: '',
-      initTimeMs: null,
-      errorMessage: null,
-      usingWorker: false,
-    };
+    })();
+
+    this.unloadPromise = promise;
+    return promise;
   }
 }
