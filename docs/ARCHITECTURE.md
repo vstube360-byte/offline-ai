@@ -1,8 +1,8 @@
-# LocalMind Architecture & Offline AI Reference
+# OAi Architecture & Offline AI Reference
 
-LocalMind is an offline-first, multi-model, multi-runtime browser AI workspace designed with strict memory awareness for **iPad 10th Generation (Apple A14 Bionic, 4 GB RAM, iPadOS Safari)** as well as desktop WebGPU browsers.
+OAi is an offline-first, multi-model, multi-runtime browser AI workspace designed with strict memory awareness for **iPad 10th Generation (Apple A14 Bionic, 4 GB RAM, iPadOS Safari)** as well as desktop WebGPU browsers.
 
-No external AI API is called and no responses are mocked or hardcoded. When no local model is loaded, LocalMind prompts the user to open the Model Library and download/load a compatible model.
+No external AI API is called and no responses are mocked or hardcoded. When no local model is loaded, OAi prompts the user to open the Model Library and download/load a compatible model.
 
 ---
 
@@ -15,7 +15,7 @@ src/
 ├── hooks/
 │   ├── useOnlineStatus.ts          # Reactive navigator.onLine listener
 │   └── usePWAInstall.ts            # beforeinstallprompt + iOS Safari install guide hook
-├── components/                     # Existing LocalMind UI (Header, Sidebar, Composer, MessageList, Modals)
+├── components/                     # Existing OAi UI (Header, Sidebar, Composer, MessageList, Modals)
 │   ├── ModelLibraryModal.tsx       # Search, filter, compatibility badges, download/load/unload, custom model form
 │   └── SettingsModal.tsx           # General, Appearance, Generation, Storage (import/export), About (PWA + Diagnostics)
 ├── workers/
@@ -133,7 +133,7 @@ If IndexedDB is blocked or unavailable (e.g., restricted private mode), storage 
 ## 8. Known iPadOS Safari Limitations & Troubleshooting
 
 - **Tab memory kills**: iPad 10th Gen (4 GB RAM) terminates WebKit content processes when total tab + GPU memory grows too large. Close other apps/tabs and start with `SmolLM2 360M` or `SmolLM2 135M`.
-- **Storage eviction**: iPadOS Safari may clear cached website data under device storage pressure. Adding LocalMind to the Home Screen and exporting important chats reduces risk.
+- **Storage eviction**: iPadOS Safari may clear cached website data under device storage pressure. Adding OAi to the Home Screen and exporting important chats reduces risk.
 - **Single-threaded WASM**: Without `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` response headers, `SharedArrayBuffer` is disabled and WASM runs single-threaded.
 - **No `beforeinstallprompt` on iOS**: Safari requires **Share -> Add to Home Screen** (guided inside Settings -> About).
 - **Direct ONNX Runtime Web**: Raw `onnxruntime-web` is exposed as a backend validator only; it does not ship a full tokenizer/KV-cache chat loop. Use **WebLLM** or **Transformers.js** for chat generation.

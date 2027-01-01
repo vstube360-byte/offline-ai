@@ -102,7 +102,7 @@ export const Sidebar = memo(function Sidebar({
           <div className="app-logo" aria-hidden="true">
             <BrandLogoIcon />
           </div>
-          <span className="app-name">LocalMind</span>
+          <span className="app-name">OAi</span>
         </div>
         <button
           id="sidebarCollapseBtn"

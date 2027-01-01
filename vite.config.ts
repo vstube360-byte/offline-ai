@@ -14,8 +14,8 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         manifest: {
           id: '/',
-          name: 'LocalMind — Offline AI Workspace',
-          short_name: 'LocalMind',
+          name: 'OAi — Offline AI Workspace',
+          short_name: 'OAi',
           description: 'Offline-first, multi-model browser AI chatbot running locally on your device.',
           theme_color: '#101010',
           background_color: '#101010',

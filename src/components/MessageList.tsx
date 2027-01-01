@@ -205,7 +205,7 @@ const MessageRow = memo(function MessageRow({
           <BrandLogoIcon />
         </span>
         <span className="assistant-label">
-          {msg.modelId ? msg.modelId : 'LocalMind'}
+          {msg.modelId ? `OAi · ${msg.modelId}` : 'OAi'}
         </span>
         {showTimestamps && (
           <span className="message-timestamp">{formatTimestamp(msg.createdAt)}</span>

@@ -8,11 +8,11 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     registerSW({
       immediate: true,
       onRegisterError(error) {
-        console.warn('[LocalMind] Service worker registration skipped:', error);
+        console.warn('[OAi] Service worker registration skipped:', error);
       },
     });
   } catch (err) {
-    console.warn('[LocalMind] Service worker unavailable:', err);
+    console.warn('[OAi] Service worker unavailable:', err);
   }
 }
 

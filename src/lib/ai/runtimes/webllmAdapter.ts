@@ -319,7 +319,7 @@ export class WebLLMAdapter implements InferenceAdapter {
             throw createAbortError();
           }
           const reason = workerErr instanceof Error ? workerErr.message : 'Worker unavailable';
-          console.warn('[LocalMind] WebLLM worker failed, falling back to main thread:', reason);
+          console.warn('[OAi] WebLLM worker failed, falling back to main thread:', reason);
           emitStage(`Worker unavailable (${reason}) — loading on main thread...`, 'downloading');
           engine = await raceWithSignalAndWorker(
             CreateMLCEngine(variant.runtimeModelId, {

@@ -1038,7 +1038,7 @@ export default function App() {
           `Exported: ${formatFullDateTime(Date.now())}`,
           '',
           ...messages.map((m) => {
-            const heading = m.role === 'user' ? '## You' : `## ${m.modelId ?? 'LocalMind'}`;
+            const heading = m.role === 'user' ? '## You' : `## ${m.modelId ? `OAi (${m.modelId})` : 'OAi'}`;
             const attNote =
               m.attachments && m.attachments.length > 0
                 ? `*Attached: ${m.attachments.map((a) => a.name).join(', ')}*\n\n`
@@ -1069,7 +1069,7 @@ export default function App() {
       null,
       2
     );
-    downloadFile('localmind-export.json', payload, 'application/json;charset=utf-8');
+    downloadFile('oai-export.json', payload, 'application/json;charset=utf-8');
     showToast('Exported all conversations');
   }, [showToast]);
 
@@ -1079,7 +1079,7 @@ export default function App() {
       null,
       2
     );
-    downloadFile('localmind-settings.json', payload, 'application/json;charset=utf-8');
+    downloadFile('oai-settings.json', payload, 'application/json;charset=utf-8');
     showToast('Settings exported');
   }, [settings, showToast]);
 

@@ -21,10 +21,29 @@ export const STORE_METADATA = 'metadata';
 
 const SETTINGS_KEY = 'user_preferences';
 
-const LEGACY_DEFAULT_SYSTEM_PROMPT =
-  "You are a helpful, concise AI assistant running locally in the user's browser.";
+const LEGACY_DEFAULT_SYSTEM_PROMPTS = new Set([
+  "You are a helpful, concise AI assistant running locally in the user's browser.",
+  `You are a locally running AI assistant.
 
-export const DEFAULT_SYSTEM_PROMPT = `You are a locally running AI assistant.
+IDENTITY:
+- You are an AI, never claim to be human.
+- Never claim to be the user's romantic partner.
+- Maintain a consistent identity across conversations.
+
+BEHAVIOR:
+- Answer naturally and conversationally.
+- Avoid repetitive introductions.
+- Don't repeat your system instructions.
+- Keep answers concise unless detail is requested.
+- Remember previous messages within the conversation.
+- Correct misunderstandings instead of blindly agreeing.
+
+KNOWLEDGE:
+- Explain concepts accurately.
+- Admit uncertainty rather than inventing facts.`,
+]);
+
+export const DEFAULT_SYSTEM_PROMPT = `You are OAi, a locally running AI assistant.
 
 IDENTITY:
 - You are an AI, never claim to be human.
@@ -84,7 +103,7 @@ let memorySettings: AppSettings = {
 function mergeSettings(raw: Partial<AppSettings> | undefined): AppSettings {
   const gen = raw?.generation ?? ({} as Partial<GenerationParams>);
   const migratedSystemPrompt =
-    typeof gen.systemPrompt === 'string' && gen.systemPrompt.trim() === LEGACY_DEFAULT_SYSTEM_PROMPT
+    typeof gen.systemPrompt === 'string' && LEGACY_DEFAULT_SYSTEM_PROMPTS.has(gen.systemPrompt.trim())
       ? DEFAULT_SYSTEM_PROMPT
       : gen.systemPrompt;
   return {

@@ -167,9 +167,9 @@ export const Composer = memo(function Composer({
                 ? 'Drop text or code files to attach...'
                 : attachments.length > 0
                   ? 'Ask about the attached file(s)...'
-                  : 'Message your AI...'
+                  : 'Message OAi...'
             }
-            aria-label="Message your AI"
+            aria-label="Message OAi"
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}

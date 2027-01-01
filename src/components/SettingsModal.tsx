@@ -461,7 +461,7 @@ export function SettingsModal({
 
                 <div className="setting-row">
                   <div className="setting-info">
-                    <span className="setting-label">LocalMind v0.2.0</span>
+                    <span className="setting-label">OAi v0.2.0</span>
                     <span className="setting-desc">
                       Offline-first, multi-model AI workspace running directly in the browser via WebLLM, Transformers.js, and ONNX Runtime Web. No external AI API calls.
                     </span>
@@ -475,8 +475,8 @@ export function SettingsModal({
                         <span className="setting-label">Install offline app</span>
                         <span className="setting-desc">
                           {isIOS
-                            ? 'Add LocalMind to your iPad Home Screen for fullscreen offline access.'
-                            : 'Install LocalMind as a standalone offline app.'}
+                            ? 'Add OAi to your iPad Home Screen for fullscreen offline access.'
+                            : 'Install OAi as a standalone offline app.'}
                         </span>
                       </div>
                       <button
