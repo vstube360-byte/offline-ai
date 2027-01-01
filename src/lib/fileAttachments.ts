@@ -1,8 +1,11 @@
 import type { ChatAttachment } from '../types.ts';
 
-export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MB per file (safe for 4 GB iPads)
+export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024; // 2 MB per text file (safe for 4 GB iPads)
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB raw image input (resized locally before saving)
+export const MAX_IMAGE_DIMENSION = 1024; // Keep vision tokens & IndexedDB footprint lean
+export const IMAGE_ESTIMATED_TOKENS = 768;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
-export const MAX_ATTACHMENT_CHARS = 32_000; // ~8k tokens cap stored per attachment
+export const MAX_ATTACHMENT_CHARS = 32_000; // ~8k tokens cap stored per text attachment
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'rst', 'tex',
@@ -13,6 +16,15 @@ const TEXT_EXTENSIONS = new Set([
   'swift', 'kt', 'kts', 'sql', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd',
   'r', 'lua', 'dart', 'vue', 'svelte', 'graphql', 'gql', 'proto', 'gradle',
   'dockerfile', 'makefile', 'gitignore', 'gitattributes', 'editorconfig', 'prettierrc',
+]);
+
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
+
+const IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
 ]);
 
 const KNOWN_TEXT_BASENAMES = new Set([
@@ -32,11 +44,16 @@ const KNOWN_TEXT_BASENAMES = new Set([
 ]);
 
 export const ATTACH_ACCEPT = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
   'text/*',
   'application/json',
   'application/xml',
   'application/javascript',
   'application/x-yaml',
+  '.png,.jpg,.jpeg,.webp,.gif',
   '.txt,.md,.markdown,.csv,.tsv,.log,.rst,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.env,.cfg,.conf,.svg',
   '.html,.htm,.css,.scss,.sass,.less,.js,.jsx,.mjs,.cjs,.ts,.tsx,.py,.rb,.php,.java,.c,.h,.cpp,.cc,.hpp,.cs,.go,.rs,.swift,.kt,.kts,.sql,.sh,.bash,.zsh,.ps1,.bat,.r,.lua,.dart,.vue,.svelte,.graphql,.proto',
 ].join(',');
@@ -53,6 +70,13 @@ export function getFileExtension(fileName: string): string {
   const lastDot = base.lastIndexOf('.');
   if (lastDot <= 0 || lastDot === base.length - 1) return '';
   return base.slice(lastDot + 1);
+}
+
+export function isVisionImageFile(file: { name: string; type?: string }): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (IMAGE_MIME_TYPES.has(mime)) return true;
+  const ext = getFileExtension(file.name);
+  return ext ? IMAGE_EXTENSIONS.has(ext) : false;
 }
 
 export function isLikelyTextFile(file: { name: string; type?: string }): boolean {
@@ -133,14 +157,122 @@ function containsBinaryBytes(sample: Uint8Array): boolean {
   return false;
 }
 
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Failed to encode image as data URL.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Failed to read image file.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const mime = blob.type || 'image/png';
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Unable to decode image file.'));
+    img.src = src;
+  });
+}
+
+async function readImageAttachment(file: File): Promise<ChatAttachment> {
+  if (file.size === 0) {
+    throw new Error(`"${file.name}" is empty.`);
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    throw new Error(
+      `"${file.name}" (${formatBytesCompact(file.size)}) exceeds the ${formatBytesCompact(MAX_IMAGE_BYTES)} image limit.`
+    );
+  }
+
+  const rawDataUrl = await blobToDataUrl(file);
+  let finalDataUrl = rawDataUrl;
+  let width: number | undefined;
+  let height: number | undefined;
+  let mimeType = file.type || 'image/png';
+  let truncated = false;
+
+  // Downscale large images strictly in the browser to keep IndexedDB storage and VRAM usage lean.
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    try {
+      const img = await loadImageElement(rawDataUrl);
+      width = img.naturalWidth || undefined;
+      height = img.naturalHeight || undefined;
+
+      const maxEdge = Math.max(img.naturalWidth, img.naturalHeight);
+      const shouldResize = maxEdge > MAX_IMAGE_DIMENSION;
+      const shouldCompress = file.size > 600 * 1024 && mimeType !== 'image/gif';
+
+      if (shouldResize || shouldCompress) {
+        const scale = shouldResize ? MAX_IMAGE_DIMENSION / maxEdge : 1;
+        const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
+        const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const outputMime = mimeType === 'image/png' && !shouldCompress ? 'image/png' : 'image/jpeg';
+          const encoded = canvas.toDataURL(outputMime, 0.85);
+          if (encoded.startsWith('data:image/')) {
+            finalDataUrl = encoded;
+            mimeType = outputMime;
+            width = targetW;
+            height = targetH;
+            truncated = shouldResize;
+          }
+        }
+      }
+    } catch {
+      // Keep original data URL if canvas resize is unavailable
+    }
+  }
+
+  return {
+    id: createAttachmentId(),
+    name: file.name.slice(0, 160),
+    sizeBytes: file.size,
+    mimeType,
+    content: '',
+    estimatedTokens: IMAGE_ESTIMATED_TOKENS,
+    kind: 'image',
+    dataUrl: finalDataUrl,
+    ...(width ? { width } : {}),
+    ...(height ? { height } : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
 /**
- * Reads a text/code/data file strictly in the browser (100% offline).
- * Rejects binary formats and oversized files honestly.
+ * Reads a text/code/data file or image strictly in the browser (100% offline).
+ * Rejects unsupported binary formats and oversized files honestly.
  */
 export async function readFileAttachment(file: File): Promise<ChatAttachment> {
+  if (isVisionImageFile(file)) {
+    return readImageAttachment(file);
+  }
+
   if (!isLikelyTextFile(file)) {
     throw new Error(
-      `"${file.name}" is not a supported text/code file. Local text models can read .txt, .md, .json, .csv, .log, and source code files (not images, PDFs, or binary docs yet).`
+      `"${file.name}" is not a supported text, code, or image file. Supported: images (.png, .jpg, .webp, .gif), .txt, .md, .json, .csv, .log, and source code files.`
     );
   }
 
@@ -158,7 +290,7 @@ export async function readFileAttachment(file: File): Promise<ChatAttachment> {
   const bytes = new Uint8Array(buffer);
   if (containsBinaryBytes(bytes)) {
     throw new Error(
-      `"${file.name}" appears to contain binary data and cannot be read by local text-only models.`
+      `"${file.name}" appears to contain binary data and cannot be read as text.`
     );
   }
 
@@ -178,23 +310,28 @@ export async function readFileAttachment(file: File): Promise<ChatAttachment> {
     mimeType: file.type || 'text/plain',
     content,
     estimatedTokens: estimateAttachmentTokens(content),
+    kind: 'text',
     ...(truncated ? { truncated: true } : {}),
   };
 }
 
 /**
- * Formats a user message with attached file contents placed BEFORE the user's question
+ * Formats a user message with attached text file contents placed BEFORE the user's question
  * so if context truncation trims from the front, the user's actual request is preserved.
+ * Image attachments are passed separately via `FormattedChatMessage.images`.
  */
 export function formatMessageWithAttachments(
   content: string,
   attachments?: ChatAttachment[]
 ): string {
-  if (!attachments || attachments.length === 0) {
+  const textAttachments = (attachments ?? []).filter(
+    (att) => att.kind !== 'image' && att.content.trim().length > 0
+  );
+  if (textAttachments.length === 0) {
     return content;
   }
 
-  const blocks = attachments.map((att) => {
+  const blocks = textAttachments.map((att) => {
     const lang = getFenceLanguage(att.name);
     const header = `[Attached file: ${att.name} (${formatBytesCompact(att.sizeBytes)}${att.truncated ? ', truncated' : ''})]`;
     // Choose a fence longer than any backtick run inside the file content
@@ -208,4 +345,11 @@ export function formatMessageWithAttachments(
     return blocks.join('\n\n');
   }
   return `${blocks.join('\n\n')}\n\n${trimmed}`;
+}
+
+export function extractImageDataUrls(attachments?: ChatAttachment[]): string[] {
+  if (!attachments || attachments.length === 0) return [];
+  return attachments
+    .filter((att) => att.kind === 'image' && typeof att.dataUrl === 'string' && att.dataUrl.startsWith('data:image/'))
+    .map((att) => att.dataUrl as string);
 }

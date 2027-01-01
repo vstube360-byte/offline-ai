@@ -13,6 +13,7 @@ interface ComposerProps {
   isGenerating: boolean;
   activeStatus: ActiveModelStatus;
   activeModelName: string | null;
+  activeModelSupportsVision?: boolean;
   isOnline: boolean;
   contextInfoText: string | null;
   onSend: (text: string) => void;
@@ -34,6 +35,7 @@ export const Composer = memo(function Composer({
   isGenerating,
   activeStatus,
   activeModelName,
+  activeModelSupportsVision = false,
   isOnline,
   contextInfoText,
   onSend,
@@ -102,6 +104,7 @@ export const Composer = memo(function Composer({
   const canSend = (value.trim().length > 0 || attachments.length > 0) && !isGenerating;
   const isLoaded = activeStatus.state === 'loaded' && Boolean(activeModelName);
   const isLoading = activeStatus.state === 'loading' || activeStatus.state === 'downloading';
+  const hasStagedImage = attachments.some((att) => att.kind === 'image');
 
   const noticeText = isLoaded
     ? `Local inference active: ${activeModelName} (${activeStatus.runtime === 'webllm' ? 'WebLLM' : 'TF.js'} · ${activeStatus.backend?.toUpperCase()})${!isOnline ? ' · Offline' : ''}`
@@ -133,27 +136,62 @@ export const Composer = memo(function Composer({
         >
           {attachments.length > 0 && (
             <div className="composer-attachments" aria-label="Attached files">
-              {attachments.map((att) => (
-                <span key={att.id} className="attachment-chip" title={att.truncated ? `${att.name} (truncated to fit local memory)` : att.name}>
-                  <span className="attachment-chip-icon" aria-hidden="true">
-                    <PaperclipIcon />
+              {attachments.map((att) => {
+                const isImage = att.kind === 'image' && Boolean(att.dataUrl);
+                const chipTitle = isImage
+                  ? `${att.name}${att.width && att.height ? ` (${att.width}×${att.height})` : ''}${att.truncated ? ' · resized locally' : ''}`
+                  : att.truncated
+                    ? `${att.name} (truncated to fit local memory)`
+                    : att.name;
+                return (
+                  <span key={att.id} className="attachment-chip" title={chipTitle}>
+                    {isImage ? (
+                      <img
+                        src={att.dataUrl}
+                        alt={att.name}
+                        className="attachment-thumb"
+                      />
+                    ) : (
+                      <span className="attachment-chip-icon" aria-hidden="true">
+                        <PaperclipIcon />
+                      </span>
+                    )}
+                    <span className="attachment-chip-name">{att.name}</span>
+                    <span className="attachment-chip-meta">
+                      {formatBytesCompact(att.sizeBytes)}
+                      {att.truncated ? (isImage ? ' · resized' : ' · truncated') : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="attachment-chip-remove"
+                      aria-label={`Remove ${att.name}`}
+                      title={`Remove ${att.name}`}
+                      onClick={() => onRemoveAttachment(att.id)}
+                    >
+                      <CloseIcon size={12} />
+                    </button>
                   </span>
-                  <span className="attachment-chip-name">{att.name}</span>
-                  <span className="attachment-chip-meta">
-                    {formatBytesCompact(att.sizeBytes)}
-                    {att.truncated ? ' · truncated' : ''}
-                  </span>
-                  <button
-                    type="button"
-                    className="attachment-chip-remove"
-                    aria-label={`Remove ${att.name}`}
-                    title={`Remove ${att.name}`}
-                    onClick={() => onRemoveAttachment(att.id)}
-                  >
-                    <CloseIcon size={12} />
-                  </button>
-                </span>
-              ))}
+                );
+              })}
+            </div>
+          )}
+
+          {hasStagedImage && !activeModelSupportsVision && (
+            <div className="composer-vision-hint" role="note">
+              <span>
+                {isLoaded
+                  ? `${activeModelName} is text-only and cannot read images.`
+                  : 'Image understanding requires a vision model.'}{' '}
+                Switch to{' '}
+                <button
+                  type="button"
+                  className="composer-vision-hint-btn"
+                  onClick={onOpenModelLibrary}
+                >
+                  Phi-3.5 Vision Instruct
+                </button>{' '}
+                in the Model Library.
+              </span>
             </div>
           )}
 
@@ -164,9 +202,11 @@ export const Composer = memo(function Composer({
             rows={1}
             placeholder={
               isDragging
-                ? 'Drop text or code files to attach...'
+                ? 'Drop images, text, or code files to attach...'
                 : attachments.length > 0
-                  ? 'Ask about the attached file(s)...'
+                  ? hasStagedImage
+                    ? 'Ask about the attached image or file...'
+                    : 'Ask about the attached file(s)...'
                   : 'Message OAi...'
             }
             aria-label="Message OAi"
@@ -181,8 +221,8 @@ export const Composer = memo(function Composer({
                 id="composerAttachBtn"
                 type="button"
                 className="icon-btn"
-                aria-label="Attach text or code file"
-                title="Attach text, markdown, JSON, CSV, or code files (processed locally)"
+                aria-label="Attach image, text, or code file"
+                title="Attach images (.png, .jpg, .webp, .gif), text, markdown, JSON, CSV, or code files (processed locally)"
                 onClick={openFilePicker}
               >
                 <PaperclipIcon />
@@ -200,7 +240,7 @@ export const Composer = memo(function Composer({
                     e.currentTarget,
                     [
                       {
-                        label: 'Attach file (local)',
+                        label: 'Attach image or file (local)',
                         icon: 'paperclip',
                         onClick: openFilePicker,
                       },

@@ -58,6 +58,7 @@ class ModelManager {
   private records = new Map<string, ModelRecord>();
   private loadAbortController: AbortController | null = null;
   private activeLoadId = 0;
+  private cancelledLoadId = -1;
   private listeners = new Set<StateListener>();
   private initialized = false;
 
@@ -293,6 +294,7 @@ class ModelManager {
   }
 
   cancelLoadOrDownload(): void {
+    this.cancelledLoadId = this.activeLoadId;
     if (this.loadAbortController) {
       this.loadAbortController.abort();
       this.loadAbortController = null;
@@ -355,7 +357,7 @@ class ModelManager {
     if (this.activeAdapter) {
       await this.unloadActiveModel();
     }
-    if (this.activeLoadId !== loadId) {
+    if (this.activeLoadId !== loadId || this.cancelledLoadId === loadId) {
       throw new LocalAIError('ABORTED', 'Model loading cancelled.');
     }
     const controller = new AbortController();

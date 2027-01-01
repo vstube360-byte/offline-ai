@@ -130,30 +130,56 @@ const MessageRow = memo(function MessageRow({
                   <div className="message-attachments" aria-label="Attached files">
                     {msg.attachments.map((att) => {
                       const isExpanded = expandedAttachmentId === att.id;
+                      const isImage = att.kind === 'image' && Boolean(att.dataUrl);
                       return (
                         <button
                           key={att.id}
                           type="button"
                           className="attachment-chip attachment-chip-btn"
                           aria-expanded={isExpanded}
-                          title={isExpanded ? 'Hide file preview' : 'Preview attached file'}
+                          title={
+                            isImage
+                              ? isExpanded
+                                ? 'Hide enlarged image'
+                                : 'View enlarged image'
+                              : isExpanded
+                                ? 'Hide file preview'
+                                : 'Preview attached file'
+                          }
                           onClick={() => setExpandedAttachmentId(isExpanded ? null : att.id)}
                         >
-                          <span className="attachment-chip-icon" aria-hidden="true">
-                            <PaperclipIcon />
-                          </span>
+                          {isImage ? (
+                            <img
+                              src={att.dataUrl}
+                              alt={att.name}
+                              className="attachment-thumb"
+                            />
+                          ) : (
+                            <span className="attachment-chip-icon" aria-hidden="true">
+                              <PaperclipIcon />
+                            </span>
+                          )}
                           <span className="attachment-chip-name">{att.name}</span>
                           <span className="attachment-chip-meta">
                             {formatBytesCompact(att.sizeBytes)}
-                            {att.truncated ? ' · truncated' : ''}
+                            {att.truncated ? (isImage ? ' · resized' : ' · truncated') : ''}
                           </span>
                         </button>
                       );
                     })}
                   </div>
-                  {expandedAtt && (
-                    <pre className="attachment-preview">{expandedAtt.content}</pre>
-                  )}
+                  {expandedAtt &&
+                    (expandedAtt.kind === 'image' && expandedAtt.dataUrl ? (
+                      <div className="attachment-image-preview-wrap">
+                        <img
+                          src={expandedAtt.dataUrl}
+                          alt={expandedAtt.name}
+                          className="attachment-image-preview"
+                        />
+                      </div>
+                    ) : (
+                      <pre className="attachment-preview">{expandedAtt.content}</pre>
+                    ))}
                 </>
               )}
               {msg.content}

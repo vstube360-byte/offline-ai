@@ -269,6 +269,12 @@ export class TransformersJSAdapter implements InferenceAdapter {
     if (!this.worker || this.status.state !== 'loaded') {
       throw new LocalAIError('NO_MODEL_LOADED', 'No Transformers.js model is loaded.');
     }
+    if (messages.some((m) => m.images && m.images.length > 0)) {
+      throw new LocalAIError(
+        'UNSUPPORTED_MODEL',
+        'Transformers.js models currently loaded in OAi are text-only. Load Phi-3.5 Vision Instruct (WebLLM) from the Model Library to analyze images.'
+      );
+    }
 
     const worker = this.worker;
     const requestId = `tf_gen_${++this.reqCounter}`;

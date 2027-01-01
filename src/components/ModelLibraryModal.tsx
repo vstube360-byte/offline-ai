@@ -591,11 +591,18 @@ export function ModelLibraryModal({
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
                           <div className="setting-info" style={{ flex: '1 1 280px' }}>
-                            <span className="setting-label">
-                              {model.name}
-                              <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>
-                                {' '}· {model.parameterCount} · {model.family}
+                            <span className="setting-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span>
+                                {model.name}
+                                <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>
+                                  {' '}· {model.parameterCount} · {model.family}
+                                </span>
                               </span>
+                              {model.supportedFeatures.vision && (
+                                <span className="model-badge" title="Supports local image uploads">
+                                  Vision
+                                </span>
+                              )}
                             </span>
                             <span className="setting-desc">{model.description}</span>
                             <span className="setting-desc" style={{ marginTop: 2 }}>

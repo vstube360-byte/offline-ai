@@ -66,6 +66,10 @@ export interface ChatAttachment {
   content: string;
   estimatedTokens: number;
   truncated?: boolean;
+  kind?: 'text' | 'image';
+  dataUrl?: string;
+  width?: number;
+  height?: number;
 }
 
 export interface ChatMessage {
@@ -220,6 +224,7 @@ export interface ModelConfig {
     topK: boolean;
     repetitionPenalty: boolean;
     thinkingMode?: boolean;
+    vision?: boolean;
   };
   variants: ModelRuntimeVariant[];
   isCustom?: boolean;

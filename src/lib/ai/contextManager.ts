@@ -1,9 +1,14 @@
 import type { ChatAttachment, ChatMessage } from '../../types.ts';
-import { formatMessageWithAttachments } from '../fileAttachments.ts';
+import {
+  IMAGE_ESTIMATED_TOKENS,
+  extractImageDataUrls,
+  formatMessageWithAttachments,
+} from '../fileAttachments.ts';
 
 export interface FormattedChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  images?: string[];
 }
 
 export interface ContextBuildResult {
@@ -30,7 +35,11 @@ export function estimateConversationTokens(
   let total = 0;
   for (const m of messages) {
     const combined = m.role === 'user' ? formatMessageWithAttachments(m.content, m.attachments) : m.content;
-    total += estimateTokens(combined) + 4; // chat template role framing overhead
+    const imageTokens =
+      m.role === 'user'
+        ? extractImageDataUrls(m.attachments).length * IMAGE_ESTIMATED_TOKENS
+        : 0;
+    total += estimateTokens(combined) + imageTokens + 4; // chat template role framing overhead
   }
   return total + 2; // assistant reply priming overhead
 }
@@ -61,10 +70,14 @@ export function buildContextWindow({
         m.status !== 'error' &&
         (m.content.trim().length > 0 || (m.attachments && m.attachments.length > 0))
     )
-    .map((m) => ({
-      role: m.role as 'user' | 'assistant',
-      content: m.role === 'user' ? formatMessageWithAttachments(m.content, m.attachments) : m.content,
-    }));
+    .map((m) => {
+      const images = m.role === 'user' ? extractImageDataUrls(m.attachments) : [];
+      return {
+        role: m.role as 'user' | 'assistant',
+        content: m.role === 'user' ? formatMessageWithAttachments(m.content, m.attachments) : m.content,
+        ...(images.length > 0 ? { images } : {}),
+      };
+    });
 
   const trimmedSystem = systemPrompt?.trim();
   const systemTokens = trimmedSystem ? estimateTokens(trimmedSystem) + 4 : 0;
@@ -75,17 +88,22 @@ export function buildContextWindow({
 
   for (let i = cleanHistory.length - 1; i >= 0; i--) {
     const msg = cleanHistory[i];
-    const msgTokens = estimateTokens(msg.content) + 4;
+    const imageTokens = (msg.images?.length ?? 0) * IMAGE_ESTIMATED_TOKENS;
+    const msgTokens = estimateTokens(msg.content) + imageTokens + 4;
 
     if (usedTokens + msgTokens <= maxPromptTokens) {
       keptReversed.push(msg);
       usedTokens += msgTokens;
     } else if (keptReversed.length === 0 && msg.role === 'user') {
       // Always keep at least the latest user turn, truncated safely if it alone overflows
-      const remainingChars = Math.max(120, (maxPromptTokens - systemTokens - 12) * 4);
+      const remainingChars = Math.max(120, (maxPromptTokens - systemTokens - imageTokens - 12) * 4);
       const clipped = msg.content.slice(-remainingChars);
-      keptReversed.push({ role: 'user', content: clipped });
-      usedTokens = systemTokens + estimateTokens(clipped) + 6;
+      keptReversed.push({
+        role: 'user',
+        content: clipped,
+        ...(msg.images && msg.images.length > 0 ? { images: msg.images } : {}),
+      });
+      usedTokens = systemTokens + estimateTokens(clipped) + imageTokens + 6;
       droppedMessageCount = i;
       break;
     } else {

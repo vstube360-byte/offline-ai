@@ -131,6 +131,7 @@ export class WebLLMAdapter implements InferenceAdapter {
   private engine: MLCEngineInterface | null = null;
   private worker: Worker | null = null;
   private stopRequested = false;
+  private activeModelSupportsVision = false;
   private status: ActiveModelStatus = {
     modelId: null,
     runtime: 'webllm',
@@ -181,6 +182,32 @@ export class WebLLMAdapter implements InferenceAdapter {
     try {
       const cacheNames = await caches.keys();
       if (!cacheNames.includes('webllm/model')) {
+        return false;
+      }
+      // Fast path: inspect webllm/model Cache API directly without loading the ~6.4 MB WebLLM bundle at startup.
+      const base = variant.sourceUrl.replace(/\/+$/, '');
+      const tensorBase = `${base}/resolve/main/`;
+      const manifestUrl = `${tensorBase}tensor-cache.json`;
+      const cache = await caches.open('webllm/model');
+      const manifestResp = await cache.match(manifestUrl);
+      if (manifestResp) {
+        const manifest = (await manifestResp.json()) as {
+          records?: { dataPath?: string }[];
+        };
+        if (Array.isArray(manifest.records) && manifest.records.length > 0) {
+          for (const rec of manifest.records) {
+            if (!rec.dataPath) continue;
+            const shardUrl = new URL(rec.dataPath, tensorBase).href;
+            const match = await cache.match(shardUrl);
+            if (!match) return false;
+          }
+          return true;
+        }
+      }
+      // If manifest wasn't matched directly, quickly verify if any cached entry belongs to this repo before falling back.
+      const keys = await cache.keys();
+      const repoPrefix = `${base}/`;
+      if (!keys.some((req) => req.url.startsWith(repoPrefix))) {
         return false;
       }
       const { hasModelInCache, prebuiltAppConfig } = await loadWebLLM();
@@ -283,6 +310,17 @@ export class WebLLMAdapter implements InferenceAdapter {
       );
       if (signal?.aborted) throw createAbortError();
 
+      const modelRecord = prebuiltAppConfig.model_list.find((m) => m.model_id === variant.runtimeModelId);
+      const isVisionModel = model.supportedFeatures.vision === true || modelRecord?.model_type === 2;
+      const overrides = modelRecord?.overrides as { context_window_size?: number; sliding_window_size?: number } | undefined;
+      const hasSlidingWindow = typeof overrides?.sliding_window_size === 'number' && overrides.sliding_window_size > 0;
+      const maxAllowedContext =
+        typeof overrides?.context_window_size === 'number' && overrides.context_window_size > 0
+          ? Math.min(model.contextWindow, overrides.context_window_size)
+          : model.contextWindow;
+      const requestedContext = Math.max(256, Math.min(config.contextLength || maxAllowedContext, maxAllowedContext));
+      const chatOpts = !hasSlidingWindow ? { context_window_size: requestedContext } : undefined;
+
       let engine: MLCEngineInterface;
       let usingWorker = false;
 
@@ -301,10 +339,15 @@ export class WebLLMAdapter implements InferenceAdapter {
 
           emitStage('Downloading model config & WASM runtime...', 'downloading');
           engine = await raceWithSignalAndWorker(
-            CreateWebWorkerMLCEngine(worker, variant.runtimeModelId, {
-              appConfig: prebuiltAppConfig,
-              initProgressCallback: progressCallback,
-            }),
+            CreateWebWorkerMLCEngine(
+              worker,
+              variant.runtimeModelId,
+              {
+                appConfig: prebuiltAppConfig,
+                initProgressCallback: progressCallback,
+              },
+              chatOpts
+            ),
             { signal, worker }
           );
           usingWorker = true;
@@ -322,20 +365,28 @@ export class WebLLMAdapter implements InferenceAdapter {
           console.warn('[OAi] WebLLM worker failed, falling back to main thread:', reason);
           emitStage(`Worker unavailable (${reason}) — loading on main thread...`, 'downloading');
           engine = await raceWithSignalAndWorker(
-            CreateMLCEngine(variant.runtimeModelId, {
-              appConfig: prebuiltAppConfig,
-              initProgressCallback: progressCallback,
-            }),
+            CreateMLCEngine(
+              variant.runtimeModelId,
+              {
+                appConfig: prebuiltAppConfig,
+                initProgressCallback: progressCallback,
+              },
+              chatOpts
+            ),
             { signal }
           );
         }
       } else {
         emitStage('Downloading model config & WASM runtime...', 'downloading');
         engine = await raceWithSignalAndWorker(
-          CreateMLCEngine(variant.runtimeModelId, {
-            appConfig: prebuiltAppConfig,
-            initProgressCallback: progressCallback,
-          }),
+          CreateMLCEngine(
+            variant.runtimeModelId,
+            {
+              appConfig: prebuiltAppConfig,
+              initProgressCallback: progressCallback,
+            },
+            chatOpts
+          ),
           { signal }
         );
       }
@@ -350,6 +401,7 @@ export class WebLLMAdapter implements InferenceAdapter {
       }
 
       this.engine = engine;
+      this.activeModelSupportsVision = isVisionModel;
       const initTimeMs = Math.round(performance.now() - start);
       this.status = {
         modelId: model.id,
@@ -406,9 +458,33 @@ export class WebLLMAdapter implements InferenceAdapter {
     let accumulated = '';
     let rawFinishReason: string | null = null;
 
+    const hasImages = messages.some((m) => m.images && m.images.length > 0);
+    if (hasImages && !this.activeModelSupportsVision) {
+      throw new LocalAIError(
+        'UNSUPPORTED_MODEL',
+        'The currently loaded model is text-only and cannot read images. Open the Model Library and load Phi-3.5 Vision Instruct (WebLLM) to analyze images.'
+      );
+    }
+
     try {
+      const apiMessages = messages.map((m) => {
+        if (m.role === 'user' && m.images && m.images.length > 0) {
+          return {
+            role: 'user' as const,
+            content: [
+              { type: 'text' as const, text: m.content || 'Describe this image.' },
+              ...m.images.map((url) => ({
+                type: 'image_url' as const,
+                image_url: { url },
+              })),
+            ],
+          };
+        }
+        return { role: m.role, content: m.content };
+      });
+
       const stream = await this.engine.chat.completions.create({
-        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        messages: apiMessages,
         stream: true,
         stream_options: { include_usage: true },
         temperature: params.temperature,
@@ -510,6 +586,7 @@ export class WebLLMAdapter implements InferenceAdapter {
       this.worker.terminate();
       this.worker = null;
     }
+    this.activeModelSupportsVision = false;
     this.status = {
       modelId: null,
       runtime: 'webllm',

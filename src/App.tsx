@@ -699,9 +699,13 @@ export default function App() {
       const trimmed = text.trim();
       if ((!trimmed && attachedFiles.length === 0) || isGenerating) return;
 
+      const hasOnlyImages =
+        attachedFiles.length > 0 && attachedFiles.every((a) => a.kind === 'image');
       const displayPrompt =
         trimmed ||
-        `Please review the attached file${attachedFiles.length > 1 ? 's' : ''}.`;
+        (hasOnlyImages
+          ? `Describe the attached image${attachedFiles.length > 1 ? 's' : ''}.`
+          : `Please review the attached file${attachedFiles.length > 1 ? 's' : ''}.`);
 
       setComposerValue('');
       if (!overrideAttachments) {
@@ -812,7 +816,9 @@ export default function App() {
       const updatedUserMsg: ChatMessage = {
         ...original,
         content: newContent,
-        estimatedTokens: estimateTokens(newContent),
+        estimatedTokens:
+          estimateTokens(newContent) +
+          (original.attachments?.reduce((sum, a) => sum + a.estimatedTokens, 0) ?? 0),
       };
 
       // Remove messages strictly after this edited user message and regenerate from the edited turn
@@ -1399,6 +1405,7 @@ export default function App() {
           isGenerating={isGenerating}
           activeStatus={activeModelStatus}
           activeModelName={activeModel?.name ?? null}
+          activeModelSupportsVision={Boolean(activeModel?.supportedFeatures.vision)}
           isOnline={isOnline}
           contextInfoText={contextInfoText}
           onSend={handleSendFromComposer}

@@ -609,21 +609,38 @@ export function validateConversationImport(raw: unknown): ImportedConversationsR
               isRecord(a) &&
               typeof a.id === 'string' &&
               typeof a.name === 'string' &&
-              typeof a.content === 'string'
+              (typeof a.content === 'string' || (a.kind === 'image' && typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/')))
           )
           .slice(0, 5)
-          .map((a) => ({
-            id: (a.id as string).slice(0, 128),
-            name: (a.name as string).slice(0, 160),
-            sizeBytes: typeof a.sizeBytes === 'number' && Number.isFinite(a.sizeBytes) ? Math.max(0, a.sizeBytes) : (a.content as string).length,
-            mimeType: typeof a.mimeType === 'string' ? a.mimeType.slice(0, 120) : 'text/plain',
-            content: (a.content as string).slice(0, 64000),
-            estimatedTokens:
-              typeof a.estimatedTokens === 'number' && Number.isFinite(a.estimatedTokens)
-                ? Math.max(0, Math.round(a.estimatedTokens))
-                : Math.ceil((a.content as string).length / 4),
-            ...(a.truncated === true ? { truncated: true } : {}),
-          }))
+          .map((a) => {
+            const isImg = a.kind === 'image' && typeof a.dataUrl === 'string' && a.dataUrl.startsWith('data:image/');
+            const safeContent = typeof a.content === 'string' ? a.content.slice(0, 64000) : '';
+            return {
+              id: (a.id as string).slice(0, 128),
+              name: (a.name as string).slice(0, 160),
+              sizeBytes:
+                typeof a.sizeBytes === 'number' && Number.isFinite(a.sizeBytes)
+                  ? Math.max(0, a.sizeBytes)
+                  : safeContent.length,
+              mimeType: typeof a.mimeType === 'string' ? a.mimeType.slice(0, 120) : isImg ? 'image/jpeg' : 'text/plain',
+              content: safeContent,
+              estimatedTokens:
+                typeof a.estimatedTokens === 'number' && Number.isFinite(a.estimatedTokens)
+                  ? Math.max(0, Math.round(a.estimatedTokens))
+                  : isImg
+                    ? 768
+                    : Math.ceil(safeContent.length / 4),
+              ...(isImg
+                ? {
+                    kind: 'image' as const,
+                    dataUrl: (a.dataUrl as string).slice(0, 6_000_000),
+                    ...(typeof a.width === 'number' && Number.isFinite(a.width) ? { width: Math.round(a.width) } : {}),
+                    ...(typeof a.height === 'number' && Number.isFinite(a.height) ? { height: Math.round(a.height) } : {}),
+                  }
+                : { kind: 'text' as const }),
+              ...(a.truncated === true ? { truncated: true } : {}),
+            };
+          })
       : undefined;
 
     validMessages.push({

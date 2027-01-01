@@ -23,9 +23,12 @@ import {
   removeCustomModel,
 } from '../src/lib/ai/registry.ts';
 import {
+  IMAGE_ESTIMATED_TOKENS,
   MAX_ATTACHMENT_CHARS,
+  extractImageDataUrls,
   formatMessageWithAttachments,
   isLikelyTextFile,
+  isVisionImageFile,
   readFileAttachment,
 } from '../src/lib/fileAttachments.ts';
 import {
@@ -478,4 +481,59 @@ test('file attachments validate text files, reject binaries, truncate large cont
   const hugeAtt = await readFileAttachment(hugeFile);
   assert.equal(hugeAtt.truncated, true);
   assert.equal(hugeAtt.content.length, MAX_ATTACHMENT_CHARS);
+});
+
+test('image attachments validate formats, stay out of text fences, and flow into contextWindow', async () => {
+  assert.equal(isVisionImageFile({ name: 'photo.png', type: 'image/png' }), true);
+  assert.equal(isVisionImageFile({ name: 'scan.JPEG', type: '' }), true);
+  assert.equal(isVisionImageFile({ name: 'shot.webp', type: 'image/webp' }), true);
+  assert.equal(isVisionImageFile({ name: 'anim.gif', type: 'image/gif' }), true);
+  assert.equal(isVisionImageFile({ name: 'vector.svg', type: 'image/svg+xml' }), false);
+  assert.equal(isVisionImageFile({ name: 'notes.md', type: 'text/markdown' }), false);
+
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const imgFile = new File([pngBytes], 'sample.png', { type: 'image/png' });
+  const imgAtt = await readFileAttachment(imgFile);
+  assert.equal(imgAtt.kind, 'image');
+  assert.ok(imgAtt.dataUrl?.startsWith('data:image/png;base64,'));
+  assert.equal(imgAtt.estimatedTokens, IMAGE_ESTIMATED_TOKENS);
+
+  assert.deepEqual(extractImageDataUrls([imgAtt]), [imgAtt.dataUrl]);
+  assert.equal(formatMessageWithAttachments('What is in this photo?', [imgAtt]), 'What is in this photo?');
+
+  const ctx = buildContextWindow({
+    history: [
+      {
+        id: 'u_img',
+        conversationId: 'c_img',
+        role: 'user',
+        content: 'Describe this image.',
+        createdAt: 1,
+        status: 'complete',
+        attachments: [imgAtt],
+      },
+    ],
+    contextLength: 2048,
+    maxNewTokens: 512,
+  });
+
+  assert.deepEqual(ctx.messages[0].images, [imgAtt.dataUrl]);
+  assert.ok(ctx.estimatedInputTokens >= IMAGE_ESTIMATED_TOKENS);
+
+  const imported = validateConversationImport({
+    conversation: { id: 'c_img', title: 'Vision Test', createdAt: 1, updatedAt: 2, preview: 'Describe' },
+    messages: [
+      {
+        id: 'u_img',
+        conversationId: 'c_img',
+        role: 'user',
+        content: 'Describe this image.',
+        createdAt: 1,
+        status: 'complete',
+        attachments: [imgAtt],
+      },
+    ],
+  });
+  assert.equal(imported.messages[0].attachments?.[0].kind, 'image');
+  assert.equal(imported.messages[0].attachments?.[0].dataUrl, imgAtt.dataUrl);
 });

@@ -150,6 +150,76 @@ export const MarkdownContent = memo(function MarkdownContent({
     return <p style={{ whiteSpace: 'pre-wrap' }}>{content}</p>;
   }
 
+  const segments = splitThinkingBlocks(content);
+  if (segments.length === 1 && segments[0].type === 'text') {
+    return <>{renderMarkdownBlocks(segments[0].content, syntaxHighlighting, onToast)}</>;
+  }
+
+  return (
+    <>
+      {segments.map((seg, idx) => {
+        if (seg.type === 'think') {
+          const trimmed = seg.content.trim();
+          return (
+            <details key={`think-${idx}`} className="thinking-block" open={!seg.closed}>
+              <summary className="thinking-summary">
+                {seg.closed ? 'Reasoning' : 'Thinking…'}
+              </summary>
+              <div className="thinking-content">
+                {trimmed || '…'}
+              </div>
+            </details>
+          );
+        }
+        return (
+          <div key={`txt-${idx}`}>
+            {renderMarkdownBlocks(seg.content, syntaxHighlighting, onToast, `s${idx}-`)}
+          </div>
+        );
+      })}
+    </>
+  );
+});
+
+interface ThinkSegment {
+  type: 'think' | 'text';
+  content: string;
+  closed?: boolean;
+}
+
+function splitThinkingBlocks(raw: string): ThinkSegment[] {
+  const segments: ThinkSegment[] = [];
+  let cursor = 0;
+
+  while (cursor < raw.length) {
+    const start = raw.indexOf('<think>', cursor);
+    if (start === -1) {
+      const rest = raw.slice(cursor);
+      if (rest) segments.push({ type: 'text', content: rest });
+      break;
+    }
+    if (start > cursor) {
+      segments.push({ type: 'text', content: raw.slice(cursor, start) });
+    }
+    const contentStart = start + '<think>'.length;
+    const end = raw.indexOf('</think>', contentStart);
+    if (end === -1) {
+      segments.push({ type: 'think', content: raw.slice(contentStart), closed: false });
+      break;
+    }
+    segments.push({ type: 'think', content: raw.slice(contentStart, end), closed: true });
+    cursor = end + '</think>'.length;
+  }
+
+  return segments;
+}
+
+function renderMarkdownBlocks(
+  content: string,
+  syntaxHighlighting: boolean,
+  onToast: (message: string) => void,
+  keyPrefix = ''
+): ReactNode[] {
   const lines = content.split(/\r?\n/);
   const blocks: ReactNode[] = [];
   let i = 0;
@@ -158,20 +228,22 @@ export const MarkdownContent = memo(function MarkdownContent({
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    const fenceMatch = line.match(/^```([\w-]*)\s*$/);
+    // Fenced code block (supports 3, 4, or more backticks so nested markdown blocks never split early)
+    const fenceMatch = line.match(/^(`{3,})([\w-]*)\s*$/);
     if (fenceMatch) {
-      const language = fenceMatch[1] || '';
+      const fenceLen = fenceMatch[1].length;
+      const closePattern = new RegExp(`^\`{${fenceLen},}\\s*$`);
+      const language = fenceMatch[2] || '';
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].match(/^```\s*$/)) {
+      while (i < lines.length && !closePattern.test(lines[i])) {
         codeLines.push(lines[i]);
         i++;
       }
       if (i < lines.length) i++;
       blocks.push(
         <CodeBlock
-          key={`code-${blockKey++}`}
+          key={`${keyPrefix}code-${blockKey++}`}
           language={language}
           code={codeLines.join('\n')}
           syntaxHighlighting={syntaxHighlighting}
@@ -325,5 +397,5 @@ export const MarkdownContent = memo(function MarkdownContent({
     );
   }
 
-  return <>{blocks}</>;
-});
+  return blocks;
+}
