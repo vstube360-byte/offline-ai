@@ -351,7 +351,12 @@ export async function executeToolCall(
           };
         }
 
-        const page = typeof call.args.page === 'number' && call.args.page >= 1 ? Math.floor(call.args.page) : null;
+        const rawPage = typeof call.args.page === 'number' ? Math.floor(call.args.page) : null;
+        let page = rawPage !== null && rawPage >= 1 ? rawPage : null;
+        if (rawPage === -1 && att.content.includes('[Page ')) {
+          const allPages = Array.from(att.content.matchAll(/\[Page\s+(\d+)\]/g)).map((m) => Number(m[1]));
+          if (allPages.length > 0) page = allPages[allPages.length - 1];
+        }
         const endPage =
           typeof call.args.endPage === 'number' && page !== null && call.args.endPage >= page
             ? Math.floor(call.args.endPage)
@@ -364,7 +369,7 @@ export async function executeToolCall(
             return {
               id,
               tool: call.tool,
-              args: { ...call.args, file: att.name },
+              args: { ...call.args, file: att.name, page, endPage },
               status: 'ok',
               summary: `Read ${att.name} (${label})`,
               output: clipOutput(`File: ${att.name} (${label})\n\n${pageSlice}`),
@@ -373,11 +378,14 @@ export async function executeToolCall(
           }
         }
 
-        const offset = Math.max(0, typeof call.args.offset === 'number' ? Math.floor(call.args.offset) : 0);
         const limit = Math.max(
           200,
           Math.min(MAX_TOOL_OUTPUT_CHARS, typeof call.args.limit === 'number' ? Math.floor(call.args.limit) : MAX_TOOL_OUTPUT_CHARS)
         );
+        const offset =
+          call.args.tail === true
+            ? Math.max(0, att.content.length - limit)
+            : Math.max(0, typeof call.args.offset === 'number' ? Math.floor(call.args.offset) : 0);
         const slice = att.content.slice(offset, offset + limit);
         const rangeNote =
           offset > 0 || att.content.length > offset + limit
@@ -435,10 +443,13 @@ export async function executeToolCall(
         for (const doc of nonImageDocs) {
           const hit = ragResults[doc.id];
           if (!hit || !hit.excerpt.trim()) continue;
-          const meta = hit.usedRag
-            ? `${hit.selectedChunks}/${hit.totalChunks} chunks`
-            : 'full excerpt';
-          sections.push(`--- ${doc.name} (${meta}) ---\n${hit.excerpt.trim()}`);
+          const pageNums = Array.from(hit.excerpt.matchAll(/\[Page\s+(\d+)\]/g)).map((m) => m[1]);
+          const uniquePages = Array.from(new Set(pageNums));
+          const metaParts = [hit.usedRag ? `${hit.selectedChunks}/${hit.totalChunks} chunks` : 'full excerpt'];
+          if (uniquePages.length > 0) {
+            metaParts.push(`page${uniquePages.length > 1 ? 's' : ''} ${uniquePages.slice(0, 6).join(', ')}`);
+          }
+          sections.push(`--- ${doc.name} (${metaParts.join(', ')}) ---\n${hit.excerpt.trim()}`);
         }
 
         return {
@@ -544,9 +555,73 @@ export async function executeToolCall(
   }
 }
 
+function cleanExtractedQuery(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["'`“”]+|["'`“”?!.;:,]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function findReferencedDoc(text: string, docs: ChatAttachment[]): ChatAttachment | undefined {
+  if (docs.length === 0) return undefined;
+  const lower = text.toLowerCase();
+  // Exact filename match first
+  const byName = docs.find((d) => lower.includes(d.name.toLowerCase()));
+  if (byName) return byName;
+  // Stem match (without extension) for filenames >= 4 chars
+  return docs.find((d) => {
+    const stem = d.name.replace(/\.[^.]+$/, '').toLowerCase();
+    if (stem.length < 4) return false;
+    const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(text);
+  });
+}
+
+function normalizeNaturalMath(raw: string): string | null {
+  let s = raw.trim().replace(/[?=]+$/g, '').trim();
+  if (!s || s.length > 120) return null;
+
+  // Avoid false positives on ISO dates, version numbers, or IP addresses
+  if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) return null;
+  if (/^\d+\.\d+\.\d+/.test(s)) return null;
+
+  // Common natural phrasing rewrites
+  s = s
+    .replace(/\b(\d+(?:\.\d+)?)\s*%\s+of\s+(\d+(?:\.\d+)?)\b/gi, '(($1 / 100) * $2)')
+    .replace(/\bsquare\s+root\s+of\s+(\d+(?:\.\d+)?)\b/gi, 'sqrt($1)')
+    .replace(/\bdivided\s+by\b/gi, '/')
+    .replace(/\bmultiplied\s+by\b/gi, '*')
+    .replace(/\btimes\b/gi, '*')
+    .replace(/\bplus\b/gi, '+')
+    .replace(/\bminus\b/gi, '-')
+    .replace(/\bmod(?:ulo)?\b/gi, '%')
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-');
+
+  // Must contain only safe arithmetic characters and at least one operator + digit
+  const allowed = /^[0-9+\-*/%^().,\s]|sqrt|abs|round|floor|ceil|min|max|pi|e/i;
+  const stripped = s.replace(/\b(?:sqrt|abs|round|floor|ceil|min|max|pi|e)\b/gi, '');
+  if (!allowed.test(s) || /[^0-9+\-*/%^().,\s]/.test(stripped)) return null;
+  if (!/\d/.test(stripped)) return null;
+  if (!/[+\-*/%^]/.test(stripped) && !/\b(?:sqrt|abs|round|floor|ceil|min|max)\s*\(/i.test(s)) {
+    return null;
+  }
+
+  return s.trim();
+}
+
+function pushUniqueCall(calls: PlannedToolCall[], next: PlannedToolCall): void {
+  const sig = `${next.tool}:${JSON.stringify(next.args)}`;
+  if (!calls.some((c) => `${c.tool}:${JSON.stringify(c.args)}` === sig)) {
+    calls.push(next);
+  }
+}
+
 /**
- * Parses explicit slash commands OR clear deterministic tool intents from the latest user message.
- * Keeps tool execution honest and local without needing giant models to emit brittle function-calling JSON.
+ * Parses explicit slash commands OR broad natural-language tool intents from the latest user message.
+ * Keeps tool execution honest, accurate, and deterministic on local models without fragile JSON prompting.
  */
 export function planToolCallsForTurn(
   userQuery: string,
@@ -575,11 +650,11 @@ export function planToolCallsForTurn(
   }
   const searchDocsCmd = trimmed.match(/^\/search\s+(.+)$/i);
   if (searchDocsCmd) {
-    return [{ tool: 'search_documents', args: { query: searchDocsCmd[1].trim() } }];
+    return [{ tool: 'search_documents', args: { query: cleanExtractedQuery(searchDocsCmd[1]) } }];
   }
   const searchChatsCmd = trimmed.match(/^\/search-chats\s+(.+)$/i);
   if (searchChatsCmd) {
-    return [{ tool: 'search_conversations', args: { query: searchChatsCmd[1].trim() } }];
+    return [{ tool: 'search_conversations', args: { query: cleanExtractedQuery(searchChatsCmd[1]) } }];
   }
   const calcCmd = trimmed.match(/^\/calc\s+(.+)$/i);
   if (calcCmd) {
@@ -589,52 +664,107 @@ export function planToolCallsForTurn(
   const calls: PlannedToolCall[] = [];
   const lower = trimmed.toLowerCase();
 
-  // 2. File listing intent
+  // 2. File listing intent (works even when 0 files are attached so the model answers honestly)
   if (
-    attachments.length > 0 &&
-    /\b(what files|which files|list (the )?files|list attachments|attached files)\b/i.test(lower)
+    /\b(?:what|which|list|show|display|count|how many)\s+(?:the\s+|my\s+|all\s+)?(?:attached\s+|uploaded\s+)?(?:files?|documents?|docs?|pdfs?|attachments?)\b/i.test(
+      lower
+    ) ||
+    /\bwhat\s+(?:did|have)\s+i\s+(?:upload(?:ed)?|attach(?:ed)?)\b/i.test(lower)
   ) {
-    calls.push({ tool: 'list_files', args: {} });
+    pushUniqueCall(calls, { tool: 'list_files', args: {} });
   }
 
-  // 3. Explicit PDF page reading request
+  // 3. Document reading & searching intents when readable files exist
   if (nonImageDocs.length > 0) {
-    const pageReq = trimmed.match(/\bpages?\s+(\d+)(?:\s*(?:-|to|through)\s*(\d+))?\b/i);
-    if (pageReq && /\b(read|show|quote|extract|summarize|what(?:'s| is) on|content)\b/i.test(lower)) {
-      const page = Number(pageReq[1]);
-      const endPage = pageReq[2] ? Number(pageReq[2]) : page;
-      const mentionedDoc = nonImageDocs.find((d) => lower.includes(d.name.toLowerCase()));
-      calls.push({
-        tool: 'read_file',
-        args: { file: mentionedDoc?.name ?? nonImageDocs[nonImageDocs.length - 1].name, page, endPage },
-      });
-    } else if (
-      /\b(search (the |this )?(file|doc|document|pdf)|find in (the |this )?(file|doc|document|pdf)|look up in)\b/i.test(
+    const referencedDoc = findReferencedDoc(trimmed, nonImageDocs);
+    const targetDocName = referencedDoc?.name ?? nonImageDocs[nonImageDocs.length - 1].name;
+    const hasReadVerb =
+      /\b(?:read|open|show|view|display|print|quote|extract|summarize|give me|inspect|check|what(?:'s| is) (?:on|in))\b/i.test(
         lower
-      )
+      );
+
+    // 3a. Specific PDF page / range / first page / last page
+    const pageRangeMatch = trimmed.match(/\b(?:pages?|pp?\.?)\s*(\d+)(?:\s*(?:-|to|through|and)\s*(\d+))?\b/i);
+    if (pageRangeMatch && (hasReadVerb || /\bon\s+(?:pages?|pp?\.?)\s*\d+/i.test(lower))) {
+      const page = Number(pageRangeMatch[1]);
+      const endPage = pageRangeMatch[2] ? Number(pageRangeMatch[2]) : page;
+      pushUniqueCall(calls, { tool: 'read_file', args: { file: targetDocName, page, endPage } });
+    } else if (/\bfirst\s+page\b/i.test(lower) && hasReadVerb) {
+      pushUniqueCall(calls, { tool: 'read_file', args: { file: targetDocName, page: 1, endPage: 1 } });
+    } else if (/\b(?:last|final)\s+page\b/i.test(lower) && hasReadVerb) {
+      pushUniqueCall(calls, { tool: 'read_file', args: { file: targetDocName, page: -1 } });
+    } else if (/\b(?:end|bottom|conclusion|closing)\s+of\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf)\b/i.test(lower)) {
+      pushUniqueCall(calls, { tool: 'read_file', args: { file: targetDocName, tail: true } });
+    } else if (
+      /\b(?:beginning|start|top|opening)\s+of\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf)\b/i.test(lower)
     ) {
-      calls.push({ tool: 'search_documents', args: { query: trimmed } });
+      pushUniqueCall(calls, { tool: 'read_file', args: { file: targetDocName, offset: 0 } });
+    } else if (
+      // 3b. Direct document search with clean query extraction
+      (() => {
+        const patterns: RegExp[] = [
+          /\b(?:where|which page|what page)\s+(?:does\s+(?:it|the\s+(?:file|doc|document|pdf)|this)\s+)?(?:mentions?|says?|talks? about|covers?|discuss(?:es)?|states?|lists?)\s+(.+)$/i,
+          /\b(?:does|is)\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf)\s+(?:mentions?|contain|include|say anything about|talk about|have)\s+(.+)$/i,
+          /\b(?:search|find|look up|locate|check)\s+(?:in\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf)\s+(?:for|about)|(?:the\s+|this\s+)?(?:file|doc|document|pdf)\s+(?:for|about))\s+(.+)$/i,
+          /\b(?:search|find|look up)\s+(.+?)\s+in\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf)\b/i,
+          /\b(?:any\s+)?(?:mentions?|references?)\s+(?:of|to)\s+(.+?)(?:\s+in\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf))?$/i,
+          /\bwhat\s+does\s+(?:the\s+|this\s+)?(?:file|doc|document|pdf|it)\s+say\s+about\s+(.+)$/i,
+        ];
+        for (const rx of patterns) {
+          const m = trimmed.match(rx);
+          if (m?.[1]) {
+            const q = cleanExtractedQuery(m[1]);
+            if (q.length >= 2) {
+              pushUniqueCall(calls, { tool: 'search_documents', args: { query: q } });
+              return true;
+            }
+          }
+        }
+        return false;
+      })()
+    ) {
+      // Matched targeted search_documents above
+    } else if (
+      (referencedDoc && hasReadVerb) ||
+      /\b(?:read|open|extract(?:\s+the)?\s+text\s+(?:from|of)|show(?:\s+me)?\s+(?:the\s+)?(?:full\s+)?contents?\s+of|dump|print)\s+(?:the\s+|this\s+|that\s+)?(?:file|doc|document|pdf|attachment|it)\b/i.test(
+        lower
+      ) ||
+      /^read\s+it\b/i.test(lower)
+    ) {
+      pushUniqueCall(calls, { tool: 'read_file', args: { file: targetDocName } });
     }
   }
 
-  // 4. Past-conversation search intent
-  const chatSearchMatch = trimmed.match(
-    /\b(?:search|find)\s+(?:my\s+)?(?:previous|past|other|saved)?\s*(?:chats?|conversations?|messages?)\s+(?:for|about)\s+["']?([^"'?.!]+)["']?/i
-  );
-  if (chatSearchMatch?.[1]) {
-    calls.push({ tool: 'search_conversations', args: { query: chatSearchMatch[1].trim() } });
+  // 4. Past-conversation / chat history search intent
+  const chatPatterns: RegExp[] = [
+    /\b(?:search|find|look through|check)\s+(?:my\s+|all\s+)?(?:previous|past|other|older|saved)?\s*(?:chats?|conversations?|messages?|history)\s+(?:for|about)\s+(.+)$/i,
+    /\b(?:did\s+we|have\s+we|did\s+i)\s+(?:ever\s+)?(?:talk|chat|speak|discuss|ask|mention)\s+(?:about\s+)?(.+?)(?:\s+(?:before|earlier|previously|in another chat))?$/i,
+    /\b(?:remember\s+when\s+we|find\s+the\s+chat\s+where\s+we)\s+(?:talked|chatted|discussed|spoke)\s+(?:about\s+)?(.+)$/i,
+    /\bwhat\s+did\s+(?:i|we)\s+say\s+(?:earlier|before|previously)\s+about\s+(.+)$/i,
+  ];
+  for (const rx of chatPatterns) {
+    const m = trimmed.match(rx);
+    if (m?.[1]) {
+      const q = cleanExtractedQuery(m[1]).replace(/\s+(?:before|earlier|previously|in another chat)$/i, '').trim();
+      if (q.length >= 2) {
+        pushUniqueCall(calls, { tool: 'search_conversations', args: { query: q } });
+        break;
+      }
+    }
   }
 
-  // 5. Simple deterministic calculation (e.g. "calculate 123 * 45" or "what is (15 + 7) * 3?")
-  const calcNatural = trimmed.match(
-    /^(?:calculate|compute|evaluate|what(?:'s| is))\s+([0-9+\-*/%^().\s×÷−]+)\s*\??$/i
+  // 5. Safe deterministic math intent (explicit verbs, percentages, word ops, or bare math expressions)
+  const calcPrefixMatch = trimmed.match(
+    /^(?:calculate|compute|evaluate|solve|simplify|how\s+much\s+is|what(?:'s| is))\s+(.+?)\s*\??$/i
   );
-  if (calcNatural?.[1] && /[+\-*/%^×÷−]/.test(calcNatural[1]) && /\d/.test(calcNatural[1])) {
+  const candidateMath = calcPrefixMatch?.[1] ?? trimmed;
+  const normalizedExpr = normalizeNaturalMath(candidateMath);
+  if (normalizedExpr) {
     try {
-      evaluateMathExpression(calcNatural[1]);
-      calls.push({ tool: 'calculate', args: { expression: calcNatural[1].trim() } });
+      evaluateMathExpression(normalizedExpr);
+      pushUniqueCall(calls, { tool: 'calculate', args: { expression: normalizedExpr } });
     } catch {
-      // Not a valid arithmetic expression; let the model answer normally.
+      // Invalid arithmetic expression; let the model handle it naturally.
     }
   }
 

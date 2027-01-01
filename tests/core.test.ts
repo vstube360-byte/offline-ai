@@ -901,3 +901,73 @@ test('local toolExecutor executes list_files, read_file pages, search_documents,
   assert.equal(imported.messages[0].toolResults?.[0].tool, 'calculate');
 });
 
+test('planToolCallsForTurn covers broad natural intents with clean query extraction and avoids false positives', async () => {
+  const doc = {
+    id: 'pdf_2',
+    name: 'solar_handbook.pdf',
+    sizeBytes: 4000,
+    mimeType: 'application/pdf',
+    kind: 'document' as const,
+    pageCount: 3,
+    content: '[Page 1]\nOverview.\n\n[Page 2]\nPanel voltage is 48V.\n\n[Page 3]\nWarranty lasts 10 years.',
+    estimatedTokens: 40,
+  };
+
+  // File listing works even with 0 attachments
+  assert.equal(planToolCallsForTurn('What did I upload?', [])[0]?.tool, 'list_files');
+  assert.equal(planToolCallsForTurn('show my files', [doc])[0]?.tool, 'list_files');
+
+  // Read intents: full read, stem reference, first/last page, tail
+  assert.equal(planToolCallsForTurn('read it', [doc])[0]?.tool, 'read_file');
+  assert.equal(planToolCallsForTurn('open solar_handbook', [doc])[0]?.tool, 'read_file');
+  assert.equal(planToolCallsForTurn('show the first page', [doc])[0]?.args.page, 1);
+  assert.equal(planToolCallsForTurn('read the last page', [doc])[0]?.args.page, -1);
+  assert.equal(planToolCallsForTurn('show the end of the file', [doc])[0]?.args.tail, true);
+
+  // Verify last-page execution returns Page 3 accurately
+  const lastPageRes = await executeToolCall(
+    { tool: 'read_file', args: { file: 'solar_handbook.pdf', page: -1 } },
+    { attachments: [doc], conversations: [], messages: [] }
+  );
+  assert.ok(lastPageRes.output.includes('Warranty lasts 10 years.'));
+  assert.ok(!lastPageRes.output.includes('Overview.'));
+
+  // Search documents extracts clean query and annotates page numbers
+  const searchIntent = planToolCallsForTurn('Which page mentions panel voltage?', [doc]);
+  assert.equal(searchIntent[0]?.tool, 'search_documents');
+  assert.equal(searchIntent[0]?.args.query, 'panel voltage');
+
+  const docSearchRes = await executeToolCall(searchIntent[0], {
+    attachments: [doc],
+    conversations: [],
+    messages: [],
+  });
+  assert.ok(docSearchRes.output.includes('page'));
+
+  // Past-conversation search intents
+  const pastChat1 = planToolCallsForTurn('Did we talk about solar inverter before?', []);
+  assert.equal(pastChat1[0]?.tool, 'search_conversations');
+  assert.equal(pastChat1[0]?.args.query, 'solar inverter');
+
+  const pastChat2 = planToolCallsForTurn('look through my history for warranty', []);
+  assert.equal(pastChat2[0]?.tool, 'search_conversations');
+  assert.equal(pastChat2[0]?.args.query, 'warranty');
+
+  // Math intents: bare expression, percentage, natural words
+  assert.equal(planToolCallsForTurn('25 * 48', [])[0]?.tool, 'calculate');
+  const pct = planToolCallsForTurn('what is 15% of 240?', []);
+  assert.equal(pct[0]?.tool, 'calculate');
+  const pctRes = await executeToolCall(pct[0], { attachments: [], conversations: [], messages: [] });
+  assert.ok(pctRes.output.endsWith('= 36'));
+
+  const words = planToolCallsForTurn('how much is 12 times 8?', []);
+  assert.equal(words[0]?.tool, 'calculate');
+  const wordsRes = await executeToolCall(words[0], { attachments: [], conversations: [], messages: [] });
+  assert.ok(wordsRes.output.endsWith('= 96'));
+
+  // False-positive guards: dates, versions, and normal chat should NOT trigger tools
+  assert.equal(planToolCallsForTurn('2027-01-01', []).length, 0);
+  assert.equal(planToolCallsForTurn('v1.2.3', []).length, 0);
+  assert.equal(planToolCallsForTurn('Tell me a short story about rain.', []).length, 0);
+});
+
